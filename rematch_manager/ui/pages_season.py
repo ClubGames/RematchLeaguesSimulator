@@ -55,8 +55,8 @@ class CalendarPage(QWidget):
         self.lbl_valid = QLabel(""); self.lbl_valid.setWordWrap(True); ml.addWidget(self.lbl_valid)
         # авторы голов/передач хозяев и гостей
         pair = QHBoxLayout()
-        ch, self.home_scorers_box = self._scorer_card("Хозяева: голы / пасы")
-        ca, self.away_scorers_box = self._scorer_card("Гости: голы / пасы")
+        ch, self.home_scorers_box = self._scorer_card("Хозяева: голы / пасы / сейвы / пропущ.")
+        ca, self.away_scorers_box = self._scorer_card("Гости: голы / пасы / сейвы / пропущ.")
         pair.addWidget(ch, 1); pair.addWidget(ca, 1); ml.addLayout(pair, 1)
         # вратари и сейвы
         self.home_keeper = QComboBox(); self.away_keeper = QComboBox()
@@ -78,7 +78,7 @@ class CalendarPage(QWidget):
         self.b_save = QPushButton("Сохранить результат"); self.b_save.setObjectName("Primary"); self.b_save.clicked.connect(self.save_manual)
         b_clear = QPushButton("Сбросить ввод"); b_clear.clicked.connect(self.reset_manual)
         brow.addWidget(self.b_save); brow.addWidget(b_clear); brow.addStretch(); ml.addLayout(brow)
-        ml.addWidget(muted("Голы авторов должны в сумме давать счёт своей команды. Сейвы и пропущенные мячи запишутся вратарю, голы и пасы — авторам; в трио максимум 3 участника с голами/передачами, включая вратаря."))
+        ml.addWidget(muted("Голы авторов должны в сумме давать счёт своей команды. Сейвы и пропущенные вписываются КАЖДОМУ игроку трио (в Rematch вратарь меняется после гола): сумма пропущенных команды = голам соперника. В трио максимум 3 участника с голами/передачами/сейвами/пропущенными, включая вратаря."))
         root.addWidget(mc, 3)
         self._scorer_spins = {}; self._keeper_default = {}
         self._last_fid = "__none__"; self._building = False
@@ -92,7 +92,7 @@ class CalendarPage(QWidget):
     def _scorer_card(self, title):
         c, l = card(title)
         hdr = QHBoxLayout()
-        for txt, fixed in (("Игрок", 0), ("Голы", 54), ("Пасы", 54)):
+        for txt, fixed in (("Игрок", 0), ("Голы", 54), ("Пасы", 54), ("Сейвы", 54), ("Пропущ.", 58)):
             h = QLabel(txt); h.setObjectName("Muted")
             if fixed:
                 h.setFixedWidth(fixed); h.setAlignment(Qt.AlignCenter)
@@ -194,13 +194,15 @@ class CalendarPage(QWidget):
                         lbl.setStyleSheet("color:#64748f")
                     gs = QSpinBox(); gs.setRange(0, 15); gs.setFixedWidth(54); gs.setAlignment(Qt.AlignCenter)
                     as_ = QSpinBox(); as_.setRange(0, 15); as_.setFixedWidth(54); as_.setAlignment(Qt.AlignCenter)
+                    sv = QSpinBox(); sv.setRange(0, 60); sv.setFixedWidth(54); sv.setAlignment(Qt.AlignCenter)
+                    cs = QSpinBox(); cs.setRange(0, 15); cs.setFixedWidth(58); cs.setAlignment(Qt.AlignCenter)
                     if not p["available"]:
-                        gs.setEnabled(False); as_.setEnabled(False)
-                    gs.valueChanged.connect(lambda *_: self._validate_manual())
-                    as_.valueChanged.connect(lambda *_: self._validate_manual())
-                    r.addWidget(lbl, 1); r.addWidget(gs); r.addWidget(as_)
+                        gs.setEnabled(False); as_.setEnabled(False); sv.setEnabled(False); cs.setEnabled(False)
+                    for _sp in (gs, as_, sv, cs):
+                        _sp.valueChanged.connect(lambda *_: self._validate_manual())
+                    r.addWidget(lbl, 1); r.addWidget(gs); r.addWidget(as_); r.addWidget(sv); r.addWidget(cs)
                     wrap = QWidget(); wrap.setLayout(r); wrap.setMinimumHeight(32); box.layout().addWidget(wrap)
-                    self._scorer_spins[(side, p["id"])] = (gs, as_)
+                    self._scorer_spins[(side, p["id"])] = (gs, as_, sv, cs)
                 box.layout().addStretch()
         finally:
             self._building = False
@@ -208,9 +210,18 @@ class CalendarPage(QWidget):
 
     def _collect(self, side):
         out = {}
-        for (sd, pid), (gs, as_) in self._scorer_spins.items():
+        for (sd, pid), (gs, as_, _sv, _cs) in self._scorer_spins.items():
             if sd == side and (gs.value() or as_.value()):
                 out[pid] = (gs.value(), as_.value())
+        return out
+
+    def _collect_stats(self, side):
+        """Сейвы/пропущенные каждого игрока (правило Rematch: вратарь меняется после гола,
+        поэтому сейвы и пропущенные вписываются любому из трио, а не только вратарю)."""
+        out = {}
+        for (sd, pid), (_gs, _as, sv, cs) in self._scorer_spins.items():
+            if sd == side and (sv.value() or cs.value()):
+                out[pid] = {"saves": sv.value(), "conceded": cs.value()}
         return out
 
     def _reset_score_inputs(self):
@@ -219,6 +230,12 @@ class CalendarPage(QWidget):
         self.home_saves.setValue(0); self.away_saves.setValue(0)
 
     def _on_score_changed(self, *_a):
+        # если пропущенные ещё не распределены — по умолчанию все на выбранного вратаря
+        for side, combo, opp in ((0, self.home_keeper, self.in_ag.value()), (1, self.away_keeper, self.in_hg.value())):
+            kid = combo.currentData()
+            entry = self._scorer_spins.get((side, kid)) if kid else None
+            if entry and all(v[3].value() == 0 for (sd, _p), v in self._scorer_spins.items() if sd == side):
+                entry[3].setValue(opp)
         self._validate_manual()
 
     def _validate_manual(self):
@@ -241,8 +258,15 @@ class CalendarPage(QWidget):
             problems.append(f"голы хозяев: распределено {h_assigned} из {hg}")
         if a_assigned != ag:
             problems.append(f"голы гостей: распределено {a_assigned} из {ag}")
-        for side_name, assign, keeper_combo in (("хозяев", ha, self.home_keeper), ("гостей", aa, self.away_keeper)):
+        hs, as_ = self._collect_stats(0), self._collect_stats(1)
+        conc_h = sum(v["conceded"] for v in hs.values()); conc_a = sum(v["conceded"] for v in as_.values())
+        if hs and conc_h != ag:
+            problems.append(f"пропущенные хозяев: распределено {conc_h} из {ag} голов гостей — впишите пропущенные каждому игроку трио")
+        if as_ and conc_a != hg:
+            problems.append(f"пропущенные гостей: распределено {conc_a} из {hg} голов хозяев — впишите пропущенные каждому игроку трио")
+        for side_name, assign, keeper_combo, _ps in (("хозяев", ha, self.home_keeper, hs), ("гостей", aa, self.away_keeper, as_)):
             trio = {pid for pid, (g, a) in assign.items() if g or a}
+            trio |= {pid for pid, v in _ps.items() if v["saves"] or v["conceded"]}
             kid = keeper_combo.currentData()
             if kid:
                 trio.add(kid)
@@ -259,8 +283,8 @@ class CalendarPage(QWidget):
             self.b_save.setEnabled(True)
 
     def reset_manual(self):
-        for gs, as_ in self._scorer_spins.values():
-            gs.setValue(0); as_.setValue(0)
+        for gs, as_, sv, cs in self._scorer_spins.values():
+            gs.setValue(0); as_.setValue(0); sv.setValue(0); cs.setValue(0)
         self._reset_score_inputs()
         for side, combo in enumerate((self.home_keeper, self.away_keeper)):
             if side in self._keeper_default and combo.count():
@@ -306,7 +330,8 @@ class CalendarPage(QWidget):
                 fid, self.in_hg.value(), self.in_ag.value(), overtime=self.chk_ot.isChecked(),
                 home_assign=self._collect(0), away_assign=self._collect(1),
                 home_keeper_id=self.home_keeper.currentData(), away_keeper_id=self.away_keeper.currentData(),
-                home_saves=self.home_saves.value(), away_saves=self.away_saves.value())
+                home_saves=self.home_saves.value(), away_saves=self.away_saves.value(),
+                home_player_stats=self._collect_stats(0) or None, away_player_stats=self._collect_stats(1) or None)
         except Exception as e:
             _err(self, e)
             return
@@ -562,7 +587,7 @@ class SeasonSimPage(QWidget):
         if not sid: return
         try:
             r = self.ctx.svc.build_playoffs(sid)
-            QMessageBox.information(self, "Плей-ин", f"Прямых участников (1-е места): {len(r.get('direct', []))}\nПар плей-ин (2 vs 3): {len(r.get('playin', []))}")
+            QMessageBox.information(self, "Плей-офф", f"Прямых участников плей-офф: {len(r.get('direct', []))}\nПар плей-ин/квалификации для построения сетки: {len(r.get('playin', []))}")
         except Exception as e: _err(self, e)
         self.ctx.changed()
 
@@ -573,7 +598,7 @@ class SeasonSimPage(QWidget):
         try:
             for _guard in range(60):
                 progressed = False
-                for stage in ("playin", "round16", "quarter", "semi", "final"):
+                for stage in ("qualifying", "playin", "round16", "quarter", "semi", "final"):
                     for tie in self.ctx.svc.playoff_ties(sid, stage):
                         while not self.ctx.svc.settle_tie(tie["id"]):
                             legs = self.ctx.svc.tie_scores(tie["id"])
@@ -637,7 +662,7 @@ class PlayoffsPage(QWidget):
         names = {r["id"]: r["name"] for r in self.ctx.conn.execute("SELECT id,name FROM clubs")}
         from ..playoffs import STAGE_RU
         lines = []
-        for stage in ("playin", "round16", "quarter", "semi", "final"):
+        for stage in ("qualifying", "playin", "round16", "quarter", "semi", "final"):
             ties = self.ctx.svc.playoff_ties(sid, stage)
             if not ties: continue
             lines.append(f"\n=== {STAGE_RU.get(stage, stage)} ===")
@@ -656,7 +681,7 @@ class PlayoffsPage(QWidget):
         if not sid: return
         rng = random.Random()
         try:
-            for stage in ("playin", "round16", "quarter", "semi", "final"):
+            for stage in ("qualifying", "playin", "round16", "quarter", "semi", "final"):
                 for tie in self.ctx.svc.playoff_ties(sid, stage):
                     if tie["winner_id"]: continue
                     legs = self.ctx.svc.tie_scores(tie["id"])

@@ -438,7 +438,7 @@ def parse_lc_group_a12(lines):
     return result
 
 # ---------- заявки сезона 13 (файлы пользователя: ЗПЛР и ПЛР) ----------
-SQUAD_PLAYER_RE = re.compile(r"^-\s+(.+?)\s*\(([А-ЯA-Z/]+),\s*(\d+),\s*(\d+)\)")
+SQUAD_PLAYER_RE = re.compile(r"^-\s+(.+?)\s*\(([А-ЯA-Z/]+),\s*(\d+),\s*(\d+)\)(.*)$")
 
 def parse_s13_squads(lines, order="ovr_age"):
     """Заявки сезона 13: «- Имя (ПОЗ, n1, n2)» под заголовками клубов.
@@ -467,7 +467,16 @@ def parse_s13_squads(lines, order="ovr_age"):
             if age > 50 and ovr < 50:  # опечатка источника (Егор Никитин (ВР, 76, 30) в ПЛР-формате)
                 ovr, age = age, ovr
             pos = POS_MAP.get(poscode.split("/")[0].strip(), poscode.split("/")[0].strip())
-            rec = {"name": name, "position": pos, "ovr": ovr, "age": age}
+            tail = pm.group(5) or ""
+            # контракт из хвоста строки: «— 2 г., $300k», «— аренда, $100k», «(LTIR, вне лимита 8)»
+            sm = re.search(r"\$\s*([\d ]+)\s*k", tail)
+            salary = int(sm.group(1).replace(" ", "")) * 1000 if sm else 0
+            ym = re.search(r"(\d+)\s*г\.", tail)
+            years = int(ym.group(1)) if ym else 0
+            rec = {"name": name, "position": pos, "ovr": ovr, "age": age,
+                   "contract_years": years, "salary": salary,
+                   "on_loan": 1 if "аренда" in tail.lower() else 0,
+                   "is_ltir": 1 if "LTIR" in tail.upper() else 0}
             if in_free or current is None:
                 free.append(rec)
             else:

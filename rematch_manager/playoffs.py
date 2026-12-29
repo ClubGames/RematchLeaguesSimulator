@@ -3,10 +3,10 @@
 1/8 и 1/4 — 2 матча по сумме; 1/2 — до 2 побед; финал — 1 матч."""
 from __future__ import annotations
 
-STAGES = ["playin", "round16", "quarter", "semi", "final"]
-STAGE_RU = {"playin": "Плей-ин", "round16": "1/8 финала", "quarter": "1/4 финала",
+STAGES = ["qualifying", "playin", "round16", "quarter", "semi", "final"]
+STAGE_RU = {"qualifying": "Квалификация ЛЧ", "playin": "Плей-ин", "round16": "1/8 финала", "quarter": "1/4 финала",
             "semi": "1/2 финала", "final": "Финал"}
-DEFAULT_FORMATS = {"playin": "two_leg", "round16": "two_leg", "quarter": "two_leg",
+DEFAULT_FORMATS = {"qualifying": "two_leg", "playin": "two_leg", "round16": "two_leg", "quarter": "two_leg",
                    "semi": "best_of_3", "final": "single"}
 
 def tie_winner(scores: list[tuple[int, int]], team_a: int, team_b: int, decider_winner: int | None = None) -> int | None:
@@ -51,3 +51,25 @@ def next_stage_pairs(winners: list[int]) -> list[tuple[int, int]]:
     for i in range(0, len(winners) - 1, 2):
         pairs.append((winners[i], winners[i + 1]))
     return pairs
+
+
+def lc_group_direct(divisions_tables: list[list[dict]]) -> list[int]:
+    """ЛЧ по файлам: из группы в плей-офф выходят 1-е и 2-е места напрямую (1/4 финала);
+    3-е место сезона 12 («Реал», 9 очков) вылетело на групповом этапе."""
+    direct = []
+    for t in divisions_tables:
+        direct += [r["club_id"] for r in t[:2]]
+    return direct
+
+def distribute_lc_groups(ordered: list[int], ngroups: int = 4) -> list[list[int]]:
+    """Распределение 16 участников по группам ЛЧ «змейкой» по корзинам:
+    ordered — сид-порядок (чемпионы/прямые первыми, победители квалификации — последними);
+    корзины по 4, в каждой группе по одному клубу из каждой корзины."""
+    pots = [ordered[i:i + ngroups] for i in range(0, len(ordered), ngroups)]
+    groups = [[] for _ in range(ngroups)]
+    for pi, pot in enumerate(pots):
+        seq = pot if pi % 2 == 0 else list(reversed(pot))
+        for gi, cid in enumerate(seq):
+            if gi < ngroups:
+                groups[gi].append(cid)
+    return groups

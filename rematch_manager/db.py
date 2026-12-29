@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS clubs(
  division_id INTEGER REFERENCES divisions(id), strength INTEGER NOT NULL DEFAULT 70,
  color TEXT NOT NULL DEFAULT '#2563eb', extra_color TEXT NOT NULL DEFAULT '#f8fafc',
  logo_path TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, deleted_at TEXT,
- budget INTEGER NOT NULL DEFAULT 0);
+ budget INTEGER NOT NULL DEFAULT 0, prestige INTEGER NOT NULL DEFAULT 50);
 CREATE TABLE IF NOT EXISTS players(
  id INTEGER PRIMARY KEY AUTOINCREMENT, first_name TEXT NOT NULL DEFAULT '',
  last_name TEXT NOT NULL DEFAULT '', number INTEGER,
@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS players(
  passing INTEGER NOT NULL DEFAULT 60, dribbling INTEGER NOT NULL DEFAULT 60,
  speed INTEGER NOT NULL DEFAULT 60, reaction INTEGER NOT NULL DEFAULT 60,
  defense INTEGER NOT NULL DEFAULT 60, goalkeeping INTEGER NOT NULL DEFAULT 40,
- stamina INTEGER NOT NULL DEFAULT 60);
+ stamina INTEGER NOT NULL DEFAULT 60,
+ contract_years INTEGER NOT NULL DEFAULT 0, salary INTEGER NOT NULL DEFAULT 0,
+ on_loan INTEGER NOT NULL DEFAULT 0, is_ltir INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS club_seasons(
  id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL REFERENCES seasons(id),
  club_id INTEGER NOT NULL REFERENCES clubs(id), conference_id INTEGER, division_id INTEGER,
@@ -126,6 +128,14 @@ def _migrate(conn) -> None:
     if "budget" not in cols:
         conn.execute("ALTER TABLE clubs ADD COLUMN budget INTEGER NOT NULL DEFAULT 0")
     conn.execute("UPDATE clubs SET budget = MAX(200000, (strength-55)*40000) WHERE budget=0 AND deleted_at IS NULL")
+    # контракты игроков (срок/зарплата/аренда/LTIR) и престиж клубов — поля из файлов заявок сезона 13
+    _pcols = [r[1] for r in conn.execute("PRAGMA table_info(players)")]
+    for _col, _ty in (("contract_years", "INTEGER NOT NULL DEFAULT 0"), ("salary", "INTEGER NOT NULL DEFAULT 0"),
+                      ("on_loan", "INTEGER NOT NULL DEFAULT 0"), ("is_ltir", "INTEGER NOT NULL DEFAULT 0")):
+        if _col not in _pcols:
+            conn.execute(f"ALTER TABLE players ADD COLUMN {_col} {_ty}")
+    if "prestige" not in cols:
+        conn.execute("ALTER TABLE clubs ADD COLUMN prestige INTEGER NOT NULL DEFAULT 50")
     # исправление стран клубов смешанных дивизионов (D/F/G): у каждого клуба — своя реальная страна
     _COUNTRY_FIX = {
         "Вильярреал": "Испания", "Бетис": "Испания", "Валенсия": "Испания",
