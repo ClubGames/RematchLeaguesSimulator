@@ -436,3 +436,50 @@ def parse_lc_group_a12(lines):
                              "ga": int(c[7]), "points": int(c[9]), "line": i + 1})
         result[key] = rows
     return result
+
+# ---------- заявки сезона 13 (файлы пользователя: ЗПЛР и ПЛР) ----------
+SQUAD_PLAYER_RE = re.compile(r"^-\s+(.+?)\s*\(([А-ЯA-Z/]+),\s*(\d+),\s*(\d+)\)")
+
+def parse_s13_squads(lines, order="ovr_age"):
+    """Заявки сезона 13: «- Имя (ПОЗ, n1, n2)» под заголовками клубов.
+    order='ovr_age' — формат ЗПЛР (позиция, OVR, возраст); 'age_ovr' — формат ПЛР.
+    Возвращает {'clubs': {имя клуба: [игроки]}, 'conf': {клуб: конференция}, 'free_agents': [...]}."""
+    clubs, conf_of, free = {}, {}, []
+    current, conf, in_free = None, None, False
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("="):
+            continue
+        up = s.upper()
+        if up.startswith("КОНФЕРЕНЦИЯ"):
+            m = re.search(r"«([^»]+)»", s)
+            conf = m.group(1).title() if m else conf
+            continue
+        if up.startswith("ДИВИЗИОН"):
+            continue
+        if "СВОБОДНЫЕ АГЕНТЫ" in up or up.startswith("ЗПЛР:") or up.startswith("ПЛР ("):
+            current, in_free = None, True
+            continue
+        pm = SQUAD_PLAYER_RE.match(s)
+        if pm:
+            name, poscode, n1, n2 = pm.group(1).strip(), pm.group(2).strip(), int(pm.group(3)), int(pm.group(4))
+            ovr, age = (n1, n2) if order == "ovr_age" else (n2, n1)
+            if age > 50 and ovr < 50:  # опечатка источника (Егор Никитин (ВР, 76, 30) в ПЛР-формате)
+                ovr, age = age, ovr
+            pos = POS_MAP.get(poscode.split("/")[0].strip(), poscode.split("/")[0].strip())
+            rec = {"name": name, "position": pos, "ovr": ovr, "age": age}
+            if in_free or current is None:
+                free.append(rec)
+            else:
+                clubs.setdefault(current, []).append(rec)
+            continue
+        if s.startswith(("ИТОГО", "Формат", "ПОТОЛОК", "МИНИМУМ", "Лимит")) or "." in s:
+            continue
+        head = s.split(" — ")[0].strip()
+        if head and head.upper() == head and any(ch.isalpha() for ch in head) and "СЕЗОН" not in head:
+            current = _clean_plr_team(head)
+            in_free = False
+            clubs.setdefault(current, [])
+            if conf:
+                conf_of[current] = conf
+    return {"clubs": clubs, "conf": conf_of, "free_agents": free}

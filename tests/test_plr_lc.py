@@ -112,3 +112,26 @@ def test_champions_cup_full_knockout(env):
     assert len(s.playoff_ties(sid, "semi")) == 2
     finals = s.playoff_ties(sid, "final")
     assert len(finals) == 1 and finals[0]["winner_id"] == champ
+
+def test_s13_squads_from_user_files(env):
+    """Канонические заявки сезона 13 из файлов пользователя внесены в обе лиги."""
+    svc, conn, lid = env
+    plr = svc._league_by_kind("plr")
+    assert svc._apply_plr_s13_squads() is None  # идемпотентно (флаг уже стоит после ensure в фикстуре)
+    ptu = svc._club_by_name("ПТУ")
+    pt = {(p["first_name"] + " " + p["last_name"]).strip()
+          for p in conn.execute("SELECT first_name,last_name FROM players WHERE club_id=?", (ptu,))}
+    assert {"Пожилой Кокос", "Джордж Бай", "Уил Мор", "Иван Ковалев"} <= pt
+    rowen = conn.execute("SELECT c.name cn FROM players p JOIN clubs c ON c.id=p.club_id "
+                         "WHERE p.last_name='Роуэн'").fetchone()
+    assert rowen["cn"] == "Реал Мадрид"
+    ugly = conn.execute("SELECT c.name cn FROM players p JOIN clubs c ON c.id=p.club_id "
+                        "WHERE p.last_name='Ugly'").fetchone()
+    assert ugly["cn"] == "Манчестер Сити"
+    active_plr = conn.execute("SELECT COUNT(*) n FROM clubs c JOIN divisions d ON d.id=c.division_id "
+                              "WHERE d.league_id=? AND c.active=1", (plr["id"],)).fetchone()["n"]
+    assert active_plr == 20
+    # совместный сезон 14 строится уже по новым двадцати клубам ПЛР
+    svc.start_joint_season(14)
+    s14 = [x for x in svc.seasons(plr["id"]) if x["number"] == 14][0]
+    assert conn.execute("SELECT COUNT(*) n FROM club_seasons WHERE season_id=?", (s14["id"],)).fetchone()["n"] == 20

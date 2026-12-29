@@ -149,13 +149,15 @@ def test_canon_squads_replace_seed_fictional(tmp_path):
     s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
     city = s._club_by_name("Манчестер Сити"); real = s._club_by_name("Реал Мадрид")
     city_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (city,))]
-    assert "Роуэн" in city_names and "Пирс" in city_names and "Ugly" in city_names
+    # Роуэн — в «Реале» по заявке сезона 13 (13 сезон составы.txt); в «Сити» — Пирс и Ugly
+    assert "Пирс" in city_names and "Ugly" in city_names
     assert "Harper" not in city_names  # сид-игрок (Jack Harper) удалён
     assert conn.execute("SELECT COUNT(*) n FROM players WHERE last_name='Ugly'").fetchone()["n"] == 1
     assert conn.execute("SELECT club_id FROM players WHERE last_name='Ugly'").fetchone()[0] == city
     real_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (real,))]
-    assert "Амато" in real_names and "Кокос" in real_names and "Ugly" not in real_names
-    # у каждого клуба ЗПЛР есть игроки (минимум 4 — у Лейпцига Ugly ушёл в «Сити»)
+    assert "Амато" in real_names and "Ugly" not in real_names
+    # заявка сезона 13 (файл пользователя) переводит Роуэна в «Реал» — проверяет тест в test_plr_lc.py
+    # у каждого клуба ЗПЛР есть игроки (полные заявки сезона 13 по 8 человек)
     few = conn.execute("SELECT c.name, COUNT(p.id) n FROM clubs c JOIN divisions d ON d.id=c.division_id "
                        "LEFT JOIN players p ON p.club_id=c.id "
                        "WHERE c.deleted_at IS NULL AND d.league_id=? GROUP BY c.id HAVING n<4", (lid,)).fetchall()

@@ -750,6 +750,17 @@ class Service:
         except Exception as e:
             self._warn("ЗПЛРвсяИстория.txt", None, f"Не удалось внести полную статистику «Манчестер Сити» (сезон 13): {e}")
             self.c.commit()
+        # канонические заявки сезона 13 обеих лиг из файлов пользователя (вшиты в программу)
+        try:
+            self._apply_zplr_s13_squads()
+        except Exception as e:
+            self._warn("13 сезон составы.txt", None, f"Заявки ЗПЛР сезона 13 не применены: {e}")
+            self.c.commit()
+        try:
+            self._apply_plr_s13_squads()
+        except Exception as e:
+            self._warn("13 сезон составы ПЛР.txt", None, f"Заявки ПЛР сезона 13 не применены: {e}")
+            self.c.commit()
 
 
     def _seed_fictional_keys(self):
@@ -1586,6 +1597,173 @@ class Service:
         self.c.commit()
 
 
+    def _bundled_squad_text(self, kind: str):
+        import sys as _sys
+        from pathlib import Path as _P
+        names = (["zplr_s13_squads.txt", "13 сезон составы.txt"] if kind == "zplr"
+                 else ["plr_s13_squads.txt", "13 сезон составы ПЛР.txt"])
+        bases = [_P(__file__).resolve().parent / "data", _P(__file__).resolve().parent.parent]
+        if getattr(_sys, "frozen", False):
+            bases.insert(0, _P(getattr(_sys, "_MEIPASS", ".")) / "rematch_manager" / "data")
+        for b in bases:
+            for n in names:
+                p = b / n
+                if p.exists():
+                    return p.read_text(encoding="utf-8", errors="ignore")
+        return None
+
+    def _apply_s13_squads(self, text, kind: str, order: str, flag: str, source_name: str):
+        """Канонические заявки сезона 13 из файлов пользователя: игроки приводятся к клубам
+        из файла (создаются новые с рейтингом OVR из файла, переехавшие получают запись о переходе),
+        выдуманные/устаревшие игроки без истории в этих клубах удаляются. Игроки с историей
+        (офсеты/матчи/переходы) не трогаются — статистика не ломается."""
+        if not text:
+            return None
+        if self.c.execute("SELECT value FROM settings WHERE key=?", (flag,)).fetchone():
+            return None
+        from .history_import import parse_s13_squads
+        from .seed import _attrs as _seed_attrs
+        import zlib as _zl
+        league = self._zplr_league() if kind == "zplr" else self._league_by_kind("plr")
+        if league is None:
+            return None
+        lid = league["id"]
+        parsed = parse_s13_squads(text.splitlines(), order)
+        # конференции ПЛР (Запад/Восток из файла)
+        conf_ids = {}
+        if kind == "plr":
+            for cn in sorted(set(parsed["conf"].values())):
+                row = self.c.execute("SELECT id FROM conferences WHERE league_id=? AND name=?", (lid, cn)).fetchone()
+                conf_ids[cn] = row["id"] if row else self.c.execute(
+                    "INSERT INTO conferences(league_id,name) VALUES(?,?)", (lid, cn)).lastrowid
+        league_clubs = {r["name"].lower(): r["id"] for r in self.c.execute(
+            "SELECT c.id, c.name FROM clubs c JOIN divisions d ON d.id=c.division_id WHERE d.league_id=? AND c.deleted_at IS NULL", (lid,))}
+        s13row = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (lid,)).fetchone()
+        s13_id = s13row["id"] if s13row else None
+        ensured, file_club_ids = set(), set()
+        created = moved = matched = 0
+        def find_club(raw):
+            key = raw.lower()
+            if key in league_clubs:
+                return league_clubs[key]
+            if kind == "plr" and key + "-2" in league_clubs:  # «Арсенал» в файле ПЛР — наш «Арсенал-2»
+                return league_clubs[key + "-2"]
+            return None
+        for raw_name, plist in parsed["clubs"].items():
+            cid = find_club(raw_name)
+            if cid is None:
+                if kind != "plr":
+                    self._warn(source_name, None, f"Заявка сезона 13: клуб не найден ({raw_name}) — пропущен.")
+                    continue
+                disp = raw_name.title().replace("Диномо", "Динамо")
+                strength = round(sum(r["ovr"] for r in plist) / len(plist)) if plist else 70
+                conf_id = conf_ids.get(parsed["conf"].get(raw_name))
+                cid = self.c.execute(
+                    "INSERT INTO clubs(name,country,conference_id,division_id,strength,color,extra_color,budget,active)"
+                    " VALUES(?,?,?,?,?,?,?,?,1)",
+                    (disp, "Россия", conf_id,
+                     self.c.execute("SELECT id FROM divisions WHERE league_id=? ORDER BY id LIMIT 1", (lid,)).fetchone()["id"],
+                     strength, "#2563eb", "#f8fafc", max(200000, (strength - 55) * 40000))).lastrowid
+                league_clubs[raw_name.lower()] = cid
+                self._warn(source_name, None, f"Заявка сезона 13: добавлен клуб ПЛР «{disp}» (есть в файле заявок, не было в истории ПЛР).")
+            file_club_ids.add(cid)
+            if kind == "plr" and parsed["conf"].get(raw_name) in conf_ids:
+                self.c.execute("UPDATE clubs SET conference_id=? WHERE id=?", (conf_ids[parsed["conf"][raw_name]], cid))
+            for rec in plist:
+                first, last = self._split_full_name(rec["name"])
+                prow = self._find_player_at(cid, rec["name"])
+                pid = prow["id"] if prow else None
+                moved_from = None
+                if pid is None:
+                    grows = self.c.execute("SELECT * FROM players WHERE last_name=?", (last,)).fetchall()
+                    exact = [r for r in grows
+                             if (r["first_name"] + " " + r["last_name"]).strip().lower() == rec["name"].lower()]
+                    # переезд — только при ТОЧНОМ совпадении полного имени: поиск по фамилии
+                    # похищал однофамильцев (Пожилой Кокос уезжал к Молодому, Баринов — в «Спарту»)
+                    cand = exact
+                    if cand:
+                        pid = cand[0]["id"]
+                        if cand[0]["club_id"] != cid:
+                            moved_from = cand[0]["club_id"]
+                            self.c.execute("UPDATE players SET club_id=? WHERE id=?", (cid, pid))
+                if pid:
+                    self.c.execute("UPDATE players SET position=?, age=?, available=1 WHERE id=?",
+                                   (rec["position"], rec["age"], pid))
+                    matched += 1
+                    if moved_from:
+                        moved += 1
+                        self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note)"
+                                       " VALUES(?,?,?,?,?)",
+                                       (pid, moved_from, cid, s13_id, f"Заявка сезона 13 ({source_name})"))
+                else:
+                    attrs = _seed_attrs(random.Random(_zl.crc32(f"ovr:{rec['name']}:{rec['ovr']}".encode("utf-8"))),
+                                        rec["position"], rec["ovr"])
+                    num = (self.c.execute("SELECT COALESCE(MAX(number),0) m FROM players WHERE club_id=?", (cid,)).fetchone()["m"] or 0) + 1
+                    pid = self.c.execute(
+                        "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
+                        "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (first, last, num, rec["position"], rec["age"], cid, *[attrs[a] for a in ATTRS])).lastrowid
+                    created += 1
+                ensured.add(pid)
+        # свободные агенты из файла (без клуба)
+        for rec in parsed["free_agents"]:
+            first, last = self._split_full_name(rec["name"])
+            grows = self.c.execute("SELECT * FROM players WHERE last_name=?", (last,)).fetchall()
+            exact = [r for r in grows if (r["first_name"] + " " + r["last_name"]).strip().lower() == rec["name"].lower()]
+            if exact:
+                continue  # уже в программе (подписан/нашёлся) — клуб не трогаем
+            attrs = _seed_attrs(random.Random(_zl.crc32(f"ovr:{rec['name']}:{rec['ovr']}".encode("utf-8"))),
+                                rec["position"], rec["ovr"])
+            self.c.execute(
+                "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
+                "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina)"
+                " VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)",
+                (first, last, None, rec["position"], rec["age"], *[attrs[a] for a in ATTRS]))
+        # чистка: в клубах из файла не должно быть выдуманных игроков без истории
+        removed = 0
+        club_names = {r["id"]: r["name"] for r in self.c.execute("SELECT id,name FROM clubs")}
+        for cid in file_club_ids:
+            for p in self.c.execute("SELECT * FROM players WHERE club_id=?", (cid,)).fetchall():
+                if p["id"] in ensured:
+                    continue
+                if kind == "plr" and club_names.get(cid) == "ПТУ" and p["last_name"] in ("Бай", "Кокос"):
+                    continue  # звёзды ПТУ из файла истории ПЛР (в заявке S13 их нет — LTIR/прочие)
+                pid = p["id"]
+                if self.c.execute("SELECT 1 FROM player_stat_offsets WHERE player_id=? UNION ALL "
+                                  "SELECT 1 FROM player_match_stats WHERE player_id=? UNION ALL "
+                                  "SELECT 1 FROM transfers WHERE player_id=? LIMIT 1", (pid, pid, pid)).fetchone():
+                    continue  # есть история — не удаляем, статистика ценнее чистоты заявки
+                self.c.execute("DELETE FROM players WHERE id=?", (pid,))
+                removed += 1
+        # ПЛР: клубы, которых нет в заявке сезона 13, уходят в запас (история сохраняется)
+        deactivated = []
+        if kind == "plr":
+            file_lowers = {k.lower() for k in parsed["clubs"]}
+            for r in self.c.execute(
+                    "SELECT c.id, c.name FROM clubs c JOIN divisions d ON d.id=c.division_id "
+                    "WHERE d.league_id=? AND c.active=1 AND c.deleted_at IS NULL", (lid,)).fetchall():
+                if r["name"].lower() not in file_lowers:
+                    self.c.execute("UPDATE clubs SET active=0 WHERE id=?", (r["id"],))
+                    deactivated.append(r["name"])
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (flag, "1"))
+        self._warn(source_name, None,
+                   f"Заявки сезона 13 применены ({'ЗПЛР' if kind == 'zplr' else 'ПЛР'}): клубов {len(file_club_ids)}, "
+                   f"игроков по файлу {matched + created} (создано {created}, переехало по файлу {moved}), "
+                   f"удалено выдуманных без истории {removed}"
+                   + (f", в запас (active=0): {', '.join(deactivated)}" if deactivated else "") + ".")
+        self.c.commit()
+        return {"clubs": len(file_club_ids), "matched": matched, "created": created,
+                "moved": moved, "removed": removed, "deactivated": deactivated}
+
+    def _apply_zplr_s13_squads(self):
+        return self._apply_s13_squads(self._bundled_squad_text("zplr"), "zplr", "ovr_age",
+                                       "zplr_s13_squads_v1", "13 сезон составы.txt")
+
+    def _apply_plr_s13_squads(self):
+        return self._apply_s13_squads(self._bundled_squad_text("plr"), "plr", "age_ovr",
+                                       "plr_s13_squads_v1", "13 сезон составы ПЛР.txt")
+
     def _league_by_kind(self, kind: str):
         return self.c.execute("SELECT * FROM leagues WHERE kind=? ORDER BY id LIMIT 1", (kind,)).fetchone()
 
@@ -1777,6 +1955,10 @@ class Service:
                                (s12lc_id, "A", "Группа A", cid, r["team"], r["played"], r["w"], r["wo"], r["po"],
                                 r["l"], r["gf"], r["ga"], r["points"], "Кубок Чемпионов, сезон 12, группа A, после MD4 (файл истории)"))
             self._warn("ЗПЛРвсяИстория.txt", 6805, "Кубок Чемпионов (ЛЧ), сезон 12: в файле документирована только группа A (Манчестер Сити, Реал Мадрид — ЗПЛР; Ханойские Фениксы, Сибирь-2 — ПЛР) снапшотами после MD3–MD4; по финальному тексту «Реал» — 3-й в группе (9 очков, 6 матчей), вылет на групповом этапе. Победитель Кубка и остальные матчи плей-офф в файле не указаны — не выдумано. Квалификация ЛЧ «Реала» (2 матча) — соперник в файле не назван.")
+        try:
+            self._apply_plr_s13_squads()
+        except Exception as e:
+            self._warn("13 сезон составы ПЛР.txt", None, f"Заявки ПЛР сезона 13 не применены: {e}")
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('plr_lc_v1','1')")
         self.c.commit()
         return True
