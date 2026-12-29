@@ -1197,16 +1197,15 @@ class Service:
                 self.c.execute("DELETE FROM club_seasons WHERE season_id=?", (s1["id"],))
                 self.c.execute("DELETE FROM seasons WHERE id=?", (s1["id"],))
                 self._warn("миграция истории", None, "Удалён пустой автоматически созданный «Сезон 1»: история лиги начинается с сезона 7.")
-        # оболочки сезонов 7–11 (завершённые): в файле нет их таблиц/результатов — ничего не выдумываем
+        # оболочки сезонов 7–11 (завершённые); таблица сезона 7 вносится позже из файла (_import_zplr_season7)
         for n in (7, 8, 9, 10, 11):
             if not self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (lid, n)).fetchone():
                 sid = self.create_season(lid, n, f"Сезон {n}")
                 self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (sid,))
         if not self.c.execute("SELECT value FROM settings WHERE key='shell_seasons_noted'").fetchone():
-            self._warn("ЗПЛРвсяИстория.txt", 6825, "Сезоны 7–11: в предоставленном файле нет итоговых таблиц и результатов этих сезонов "
-                     "(есть только фрагменты, например: «Брайтон» — дивизион B, сезон 11, 4-е место, 27 очков). "
-                     "Сезоны 7–11 созданы как исторические оболочки без выдуманных данных. Полностью импортирован сезон 12, "
-                     "сезон 13 продолжается с 29-го тура. Если пришлёте таблицы/результаты сезонов 7–11 — внесём как есть.")
+            self._warn("ЗПЛРвсяИстория.txt", 6825, "Сезон 7 внесён из файла истории (серия «РБ Лейпцига», туры 1–14; в файле подписана как сезон 1 — программная нумерация ведётся с 7): последний снимок (после тура 14) внесён как итоговая таблица сезона 7. "
+                     "Сезоны 8–11 в файле отсутствуют: дамп переходит от сезона 7 сразу к сезону 12 (единственное упоминание 11-го — «Брайтон», 4-е место, 27 очков) — сезоны 8–11 остались оболочками без выдуманных данных. Полностью импортирован сезон 12, "
+                     "сезон 13 продолжается с 29-го тура.")
             self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('shell_seasons_noted','1')")
         self.c.commit()
         try:
@@ -2033,7 +2032,8 @@ class Service:
         if not divA:
             warn(None, "Сезон 13: таблица дивизиона A после 28 туров в файле не найдена")
         warn(7851, "Сезон 13: в файле истории есть таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Полные результаты всех матчей и статистика игроков сезона 13 вносятся из файлов ZPLR_S13/ZPLR_S13_stats, если они приложены к программе; без них дивизионы B–H продолжат сезон 13 с 29-го тура с нуля по играм программы.")
-        warn(None, "Сезоны 7–11: история лиги начинается с сезона 7. В предоставленном файле нет итоговых таблиц и результатов сезонов 7–11 (только фрагменты, например «Брайтон» в сезоне 11: дивизион B, 4-е место, 27 очков) — сезоны 7–11 созданы оболочками без выдуманных данных. Сезон 12 импортирован полностью, сезон 13 — с текущего момента после 28-го тура.")
+        # Сезон 7 вносится отдельным шагом _import_zplr_season7 (серия «Лейпцига» из этого же файла);
+        # сезоны 8–11 в дампе отсутствуют (переход 7→12) — предупреждение об этом пишет тот шаг.
         # игроки «Сити» в сезоне 13 (состав из файла, incl. Ivan Ugly)
         city_id = self._club_by_name("Манчестер Сити")
         city_stats = parse_city_stats_table(lines)
@@ -2555,6 +2555,50 @@ class Service:
         self.c.commit()
         return fixed
 
+    def _import_zplr_season7(self, text) -> int:
+        """Сезон 7 ЗПЛР из файла истории: серия «РБ Лейпцига» (в файле подписана как сезон 1;
+        пользователь вёл сезоны подряд без заголовков, программная нумерация — с 7).
+        Вносится последний снимок серии — ZPLR_tables_round14 (после тура 14): финальной
+        таблицы и плей-офф за сезон 7 в файле нет, дамп переходит сразу к сезону 12.
+        Сезоны 8–11 в файле отсутствуют. Идемпотентно (флаг zplr_s7_from_file_v1)."""
+        if self.c.execute("SELECT value FROM settings WHERE key='zplr_s7_from_file_v1'").fetchone():
+            return 0
+        league = self._zplr_league()
+        if league is None or not text:
+            return 0
+        s7 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=7", (league["id"],)).fetchone()
+        if s7 is None:
+            return 0
+        sid = s7["id"]
+        lines = text.splitlines()
+        start = next((i for i, l in enumerate(lines) if "ZPLR_tables_round14" in l), None)
+        if start is None:
+            self._warn("ЗПЛРвсяИстория.txt", None, "Сезон 7: снимок после тура 14 (ZPLR_tables_round14) в файле не найден — сезон 7 остался оболочкой.")
+            self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('zplr_s7_from_file_v1','1')")
+            self.c.commit()
+            return 0
+        end = next((i for i in range(start + 1, len(lines)) if "Комментарий тренера" in lines[i]), min(len(lines), start + 200))
+        from .history_import import parse_s13_stats
+        rows = parse_s13_stats(lines[start:end])["standings"]
+        self.c.execute("DELETE FROM season_offsets WHERE season_id=?", (sid,))
+        self.c.execute("DELETE FROM historical_tables WHERE season_id=?", (sid,))
+        inserted = 0
+        for r in rows:
+            cid = self._club_by_name(r["team"])
+            if not cid:
+                continue
+            self.c.execute("INSERT OR REPLACE INTO season_offsets(season_id,club_id,played,w,wo,po,l,gf,ga) VALUES(?,?,?,?,?,?,?,?,?)",
+                           (sid, cid, r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"]))
+            self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (sid, r["div_letter"], r["div_name"], cid, r["team"], r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"], r["points"],
+                            f"Файл истории ЗПЛР, серия «Лейпцига» (программный сезон 7), снимок после тура 14, строка {start + r['line']}"))
+            inserted += 1
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('zplr_s7_from_file_v1','1')")
+        self._warn("ЗПЛРвсяИстория.txt", start + 1,
+                   f"Сезон 7 ЗПЛР внесён из файла истории: серия «РБ Лейпцига» (туры 1–14; в файле подписана как сезон 1) — последний снимок (тур 14) внесён как итоговая таблица сезона 7 ({inserted} клубов). Плей-офф и чемпиона за сезон 7 в файле нет. Сезоны 8–11 в файле отсутствуют (дамп переходит 7→12) — остались оболочками.")
+        self.c.commit()
+        return inserted
+
     def _league_by_kind(self, kind: str):
         return self.c.execute("SELECT * FROM leagues WHERE kind=? ORDER BY id LIMIT 1", (kind,)).fetchone()
 
@@ -2949,6 +2993,11 @@ class Service:
             self._fix_s13_file_overalls()
         except Exception as e:
             self._warn("OVR из файлов заявок", None, f"Приведение атрибутов к OVR из файлов заявок не удалось: {e}")
+            self.c.commit()
+        try:
+            self._import_zplr_season7(text)
+        except Exception as e:
+            self._warn("ЗПЛРвсяИстория.txt", None, f"Сезон 7 ЗПЛР из файла истории не внесён: {e}")
             self.c.commit()
         try:
             self._ensure_lc13()

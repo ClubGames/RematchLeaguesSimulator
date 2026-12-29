@@ -247,3 +247,18 @@ def test_ovr_fixup_repairs_existing_db(env):
     row = conn.execute("SELECT * FROM players WHERE id=?", (ugly["id"],)).fetchone()
     assert abs(s._overall_of(dict(row)) - 93) <= 1
     assert s._fix_s13_file_overalls() == 0  # второй запуск — по флагу, ничего не трогает
+
+
+def test_zplr_season7_from_file(env):
+    """Сезон 7 программы = серия «Лейпцига» из файла истории (снимок после тура 14, строка 6379)."""
+    s, conn, lid = env
+    z = s._zplr_league()
+    s7 = [x for x in s.seasons(z["id"]) if x["number"] == 7][0]["id"]
+    rows = conn.execute("SELECT * FROM historical_tables WHERE season_id=?", (s7,)).fetchall()
+    assert len(rows) == 40
+    assert conn.execute("SELECT COUNT(*) n FROM season_offsets WHERE season_id=?", (s7,)).fetchone()["n"] == 40
+    city = [r for r in rows if r["club_name"] == "Манчестер Сити"][0]
+    assert (city["played"], city["w"], city["wo"], city["points"]) == (9, 8, 1, 25)
+    real = [r for r in rows if r["club_name"] == "Реал Мадрид"][0]
+    assert (real["played"], real["points"], real["div_letter"]) == (9, 27, "C")
+    assert s._import_zplr_season7(s.bundled_history_text()) == 0  # идемпотентно по флагу
