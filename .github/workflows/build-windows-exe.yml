@@ -38,7 +38,7 @@ jobs:
       - name: Build RematchLeagueManager.exe
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --windowed --name RematchLeagueManager --collect-all PySide6 main.py
+          pyinstaller --noconfirm --clean --windowed --onefile --name RematchLeagueManager --collect-all PySide6 main.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item dist\RematchLeagueManager.exe | Select-Object Name, Length
 
