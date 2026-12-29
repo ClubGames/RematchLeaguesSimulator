@@ -31,7 +31,11 @@ class Service:
                              (league_id, number, name or f"Сезон {number}"))
         sid = cur.lastrowid
         # снапшот членства клубов лиги на сезон (сохраняет историю при перемещениях)
-        for club in self.c.execute("SELECT * FROM clubs WHERE active=1 AND deleted_at IS NULL").fetchall():
+        for club in self.c.execute(
+                "SELECT c.* FROM clubs c WHERE c.active=1 AND c.deleted_at IS NULL AND ("
+                "EXISTS(SELECT 1 FROM divisions d WHERE d.id=c.division_id AND d.league_id=?) "
+                "OR EXISTS(SELECT 1 FROM conferences cf WHERE cf.id=c.conference_id AND cf.league_id=?)) "
+                "ORDER BY c.id", (league_id, league_id)).fetchall():
             self.c.execute("INSERT OR IGNORE INTO club_seasons(season_id,club_id,conference_id,division_id) VALUES(?,?,?,?)",
                            (sid, club["id"], club["conference_id"], club["division_id"]))
         self.c.commit()
@@ -184,7 +188,11 @@ class Service:
 
     # ---------- таблицы / статистика ----------
     def division_tables(self, season_id: int, stage: str = "regular") -> dict:
-        divs = self.c.execute("SELECT * FROM divisions ORDER BY letter").fetchall()
+        _srow = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()
+        if _srow:
+            divs = self.c.execute("SELECT * FROM divisions WHERE league_id=? ORDER BY letter", (_srow["league_id"],)).fetchall()
+        else:
+            divs = self.c.execute("SELECT * FROM divisions ORDER BY letter").fetchall()
         out = {}
         for d in divs:
             ids = [r["club_id"] for r in self.c.execute(
@@ -282,15 +290,19 @@ class Service:
         playin_winners = [r["winner_id"] for r in self.c.execute(
             "SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='playin' AND winner_id IS NOT NULL ORDER BY tie_index", (season_id,))]
         tables = list(self.division_tables(season_id).values())
-        if playin_winners and tables and not self.c.execute("SELECT 1 FROM playoff_ties WHERE season_id=? AND stage='round16'", (season_id,)).fetchone():
+        if playin_winners and tables:
             direct = [t[0]["club_id"] for t in tables if t]
-            pairs = po.make_round16(direct, playin_winners)
-            league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
-            r16fmt = self.league_rules(league_id)["fmt_round16"]
-            for i, (a, b) in enumerate(pairs):
-                self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,format) VALUES(?,?,?,?,?,?)",
-                               (season_id, "round16", i, a, b, r16fmt)); created.append((a, b))
-            self.c.commit()
+            _total = len(direct) + len(playin_winners)
+            # стартовый раунд по числу команд: 16 -> 1/8, 8 (ЛЧ: группы) -> 1/4, 4 -> 1/2, 2 -> финал
+            _stage = {16: "round16", 8: "quarter", 4: "semi", 2: "final"}.get(_total, "round16")
+            if not self.c.execute("SELECT 1 FROM playoff_ties WHERE season_id=? AND stage=?", (season_id, _stage)).fetchone():
+                pairs = po.make_round16(direct, playin_winners)
+                league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
+                _fmt = self.league_rules(league_id)[f"fmt_{_stage}"]
+                for i, (a, b) in enumerate(pairs):
+                    self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,format) VALUES(?,?,?,?,?,?)",
+                                   (season_id, _stage, i, a, b, _fmt)); created.append((a, b))
+                self.c.commit()
         order = ["round16", "quarter", "semi", "final"]
         league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
         rules = self.league_rules(league_id)
@@ -713,6 +725,12 @@ class Service:
             self._migrate_v3_divisions()
         except Exception as e:
             self._warn("миграция истории v3", None, f"Не удалось применить каноническую группировку дивизионов: {e}")
+            self.c.commit()
+        # ПЛР и Кубок Чемпионов — вторая лига и кросс-лиговый турнир (свои файлы вшиты в программу)
+        try:
+            self._ensure_plr_and_lc()
+        except Exception as e:
+            self._warn("ПЛР/ЛЧ", None, f"Не удалось загрузить ПЛР и Кубок Чемпионов: {e}")
             self.c.commit()
         # канонические составы из файла пользователя вместо вымышленных сид-игроков
         if text and not self.c.execute("SELECT value FROM settings WHERE key='canon_squads_v2'").fetchone():
@@ -1567,6 +1585,285 @@ class Service:
         self.c.execute("DELETE FROM seasons WHERE id=?", (season_id,))
         self.c.commit()
 
+
+    def _league_by_kind(self, kind: str):
+        return self.c.execute("SELECT * FROM leagues WHERE kind=? ORDER BY id LIMIT 1", (kind,)).fetchone()
+
+    def bundled_plr_text(self):
+        import sys as _sys
+        from pathlib import Path as _P
+        candidates = [_P(__file__).resolve().parent / "data" / "plr_history.txt",
+                      _P(__file__).resolve().parent.parent / "ПЛРс4сезона.txt"]
+        if getattr(_sys, "frozen", False):
+            candidates.insert(0, _P(getattr(_sys, "_MEIPASS", ".")) / "rematch_manager" / "data" / "plr_history.txt")
+        for c in candidates:
+            if c.exists():
+                return c.read_text(encoding="utf-8", errors="ignore")
+        return None
+
+    def _ensure_plr_and_lc(self, text: str | None = None):
+        """ПЛР (вторая лига) и Кубок Чемпионов (ЛЧ) — загружаются сами при первом запуске,
+        как история ЗПЛР. Идемпотентно по флагу plr_lc_v1. Ничего не выдумывает:
+        в файле ПЛР есть снапшоты после туров 1–5 и нарратив о чемпионах (ПТУ, затем Сибирь-2);
+        составы ПЛР в файле не даны (кроме звёзд ПТУ) — клубы получают игровые составы,
+        как стартовый сид ЗПЛР в ранних версиях."""
+        if self.c.execute("SELECT value FROM settings WHERE key='plr_lc_v1'").fetchone():
+            return False
+        if text is None:
+            text = self.bundled_plr_text()
+        from .history_import import PLR_CLUBS_FROM_CALENDAR, parse_plr_snapshot_blocks, parse_lc_group_a12
+        from .seed import POSSEQ, _attrs as _seed_attrs
+        lines = text.splitlines() if text else []
+        blocks = parse_plr_snapshot_blocks(lines) if lines else []
+        # ---------- ПЛР: лига, конференция, один дивизион (20 клубов, одна таблица) ----------
+        plr = self._league_by_kind("plr")
+        if plr is None:
+            cur = self.c.execute("INSERT INTO leagues(name,format,kind) VALUES(?,?,?)",
+                                 ("ПЛР (Премьер Лига Рематча)", "single", "plr"))
+            plr_id = cur.lastrowid
+        else:
+            plr_id = plr["id"]
+        conf = self.c.execute("SELECT id FROM conferences WHERE league_id=? AND name='ПЛР'", (plr_id,)).fetchone()
+        if not conf:
+            conf_id = self.c.execute("INSERT INTO conferences(league_id,name) VALUES(?,?)", (plr_id, "ПЛР")).lastrowid
+        else:
+            conf_id = conf["id"]
+        div = self.c.execute("SELECT id FROM divisions WHERE league_id=? AND letter='A'", (plr_id,)).fetchone()
+        if not div:
+            div_id = self.c.execute("INSERT INTO divisions(league_id,conference_id,name,letter) VALUES(?,?,?,?)",
+                                    (plr_id, conf_id, "ПЛР — Премьер Лига Рематча", "A")).lastrowid
+        else:
+            div_id = div["id"]
+        strength_by_team = {}
+        if blocks:
+            for rank, row in enumerate(blocks[-1]["rows"]):
+                strength_by_team[row["team"]] = 86 - rank
+        palette = ["#dc2626", "#2563eb", "#059669", "#d97706", "#7c3aed", "#db2777", "#0891b2", "#65a30d",
+                   "#ea580c", "#4f46e5", "#0d9488", "#b45309", "#9333ea", "#be185d", "#0369a1", "#15803d",
+                   "#a16207", "#6d28d9", "#e11d48", "#0284c7"]
+        firsts = ["Иван", "Артём", "Сергей", "Дмитрий", "Александр", "Михаил", "Олег", "Никита", "Егор", "Павел", "Антон", "Григорий"]
+        lasts = ["Волков", "Соколов", "Лебедев", "Козлов", "Новиков", "Морозов", "Петров", "Фёдоров", "Егоров", "Орлов", "Макаров", "Андреев"]
+        rng = random.Random(1313)
+        club_ids = {}
+        for idx, name in enumerate(PLR_CLUBS_FROM_CALENDAR):
+            strength = strength_by_team.get(name, 70)
+            row = self.c.execute("SELECT id FROM clubs WHERE name=?", (name,)).fetchone()
+            _drow = self.c.execute("SELECT league_id FROM divisions WHERE id=(SELECT division_id FROM clubs WHERE id=?)", (row["id"],)).fetchone() if row else None
+            if row and (not _drow or _drow["league_id"] != plr_id):
+                # имя уже занято клубом другой лиги (Арсенал есть и в ЗПЛР) — плр-версия под именем «Арсенал-2»
+                alt = name + "-2"
+                row2 = self.c.execute("SELECT id FROM clubs WHERE name=?", (alt,)).fetchone()
+                if row2:
+                    cid = row2["id"]; club_ids[name] = cid; continue
+                cid = self.c.execute(
+                    "INSERT INTO clubs(name,country,conference_id,division_id,strength,color,extra_color,budget,active)"
+                    " VALUES(?,?,?,?,?,?,?,?,1)",
+                    (alt, "Россия", conf_id, div_id, strength, palette[idx % len(palette)], "#f8fafc",
+                     max(200000, (strength - 55) * 40000))).lastrowid
+            elif row:
+                cid = row["id"]
+            else:
+                cid = self.c.execute(
+                    "INSERT INTO clubs(name,country,conference_id,division_id,strength,color,extra_color,budget,active)"
+                    " VALUES(?,?,?,?,?,?,?,?,1)",
+                    (name, "Россия", conf_id, div_id, strength, palette[idx % len(palette)], "#f8fafc",
+                     max(200000, (strength - 55) * 40000))).lastrowid
+            club_ids[name] = cid
+            if not self.c.execute("SELECT 1 FROM players WHERE club_id=? LIMIT 1", (cid,)).fetchone():
+                for pi, pos in enumerate(POSSEQ):
+                    attrs = _seed_attrs(rng, pos, strength)
+                    self.c.execute(
+                        "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
+                        "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (firsts[(idx * 2 + pi) % len(firsts)], lasts[(idx * 3 + pi * 2) % len(lasts)],
+                         pi + 1, pos, rng.randint(19, 30), cid, *[attrs[a] for a in ATTRS]))
+        # звёзды ПТУ из файла (остальные составы в файле не приведены)
+        ptu = club_ids.get("ПТУ")
+        if ptu:
+            for full, pos, num in (("Пожилой Кокос", "Вратарь", 1), ("Джордж Бай", "Нападающий", 9)):
+                pid = self._ensure_canon_player(ptu, full, pos)
+                if pid:
+                    self.c.execute("UPDATE players SET number=? WHERE id=?", (num, pid))
+        self.c.commit()
+        # сезоны 7–11 — оболочки (в файле ПЛР их данных нет), 12–13 завершённые (см. предупреждения)
+        for n in (7, 8, 9, 10, 11):
+            if not self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (plr_id, n)).fetchone():
+                sid = self.create_season(plr_id, n, f"Сезон {n}")
+                self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (sid,))
+        def _plr_season(n):
+            r = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (plr_id, n)).fetchone()
+            if not r:
+                sid = self.create_season(plr_id, n, f"Сезон {n}")
+                self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (sid,))
+                return sid
+            return r["id"]
+        def _champion_tie(sid, winner_name):
+            wid = club_ids.get(winner_name)
+            if wid and not self.c.execute("SELECT 1 FROM playoff_ties WHERE season_id=? AND stage='final'", (sid,)).fetchone():
+                self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,winner_id,format)"
+                               " VALUES(?,?,?,?,?,?,?)", (sid, "final", 0, wid, None, wid, "single"))
+        s12 = _plr_season(12)
+        _champion_tie(s12, "ПТУ")
+        s13 = _plr_season(13)
+        if blocks:
+            last = blocks[-1]
+            self.c.execute("DELETE FROM historical_tables WHERE season_id=?", (s13,))
+            self.c.execute("DELETE FROM season_offsets WHERE season_id=?", (s13,))
+            for r in last["rows"]:
+                cid = club_ids.get(r["team"])
+                if not cid:
+                    continue
+                self.c.execute("INSERT OR REPLACE INTO season_offsets(season_id,club_id,played,w,wo,po,l,gf,ga)"
+                               " VALUES(?,?,?,?,?,?,?,?,?)",
+                               (s13, cid, r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"]))
+                self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note)"
+                               " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (s13, "A", "ПЛР — Премьер Лига Рематча", cid, r["team"], r["played"], r["w"], r["wo"],
+                                r["po"], r["l"], r["gf"], r["ga"], r["points"],
+                                f"Снапшот ПЛР после {last['played']} туров из файла (строка {r['line']})"))
+        _champion_tie(s13, "Сибирь-2")
+        self._warn("ПЛРс4сезона.txt", 4, "ПЛР: в файле — нарратив сезона (в своей нумерации «сезон 4») со снапшотами таблицы после туров 1–5 и обсуждение итогов предыдущего сезона. В программе это сезоны 12–13 общей нумерации: чемпион 12-го — «ПТУ» (финал со «Спартой» по нарративу; по обсуждённой таблице регулярки 1-й «Ураган» (109), «ПТУ» 7-й — противоречие источника, помечено здесь), чемпион 13-го — «Сибирь-2» (финал файла). Итоговой таблицы сезона 13 в файле нет — внесён последний снапшот (после 5 туров). Сезоны 7–11 ПЛР — оболочки без выдуманных данных. Следующий сезон обе лиги начинают вместе — №14 (кнопка «Начать общий сезон» в Лигах).")
+        self._warn("ПЛРс4сезона.txt", None, "Ugly в файле ПЛР — игрок «ПТУ», в файле ЗПЛР — «Реала» (сезон 12) и «Манчестер Сити» (сезон 13). В программе игрок один и числится за «Манчестер Сити»; дубликат в ПТУ не создаётся.")
+        # ---------- Кубок Чемпионов (ЛЧ): лига, сезон 12, группа A ----------
+        lc = self._league_by_kind("champions")
+        if lc is None:
+            lc_id = self.c.execute("INSERT INTO leagues(name,format,kind) VALUES(?,?,?)",
+                                   ("Кубок Чемпионов (ЛЧ)", "division", "champions")).lastrowid
+        else:
+            lc_id = lc["id"]
+        lconf = self.c.execute("SELECT id FROM conferences WHERE league_id=? AND name='Кубок Чемпионов'", (lc_id,)).fetchone()
+        lconf_id = lconf["id"] if lconf else self.c.execute(
+            "INSERT INTO conferences(league_id,name) VALUES(?,?)", (lc_id, "Кубок Чемпионов")).lastrowid
+        group_ids = {}
+        for letter in ("A", "B", "C", "D"):
+            g = self.c.execute("SELECT id FROM divisions WHERE league_id=? AND letter=?", (lc_id, letter)).fetchone()
+            group_ids[letter] = g["id"] if g else self.c.execute(
+                "INSERT INTO divisions(league_id,conference_id,name,letter) VALUES(?,?,?,?)",
+                (lc_id, lconf_id, f"Группа {letter}", letter)).lastrowid
+        s12lc = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=12", (lc_id,)).fetchone()
+        if not s12lc:
+            s12lc_id = self.create_season(lc_id, 12, "Кубок Чемпионов 12")
+            self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (s12lc_id,))
+            self.c.execute("DELETE FROM club_seasons WHERE season_id=?", (s12lc_id,))
+            if not self.c.execute("SELECT 1 FROM clubs WHERE name='Ханойские Фениксы'").fetchone():
+                # вне дивизионов лиг (только участник ЛЧ-12) — чтобы не попадал в счётчики/календарь ПЛР
+                self.c.execute("INSERT INTO clubs(name,country,conference_id,division_id,strength,color,extra_color,budget,active)"
+                               " VALUES(?,?,NULL,NULL,?,?,?,?,0)", ("Ханойские Фениксы", "Вьетнам", 72, "#ea580c", "#f8fafc", 400000))
+                self.c.commit()
+            by_lower = {r["name"].lower(): r["id"] for r in self.c.execute("SELECT id,name FROM clubs")}
+            for nm in ("Манчестер Сити", "Реал Мадрид", "Ханойские Фениксы", "Сибирь-2"):
+                cid = by_lower.get(nm.lower())
+                if cid:
+                    self.c.execute("INSERT OR IGNORE INTO club_seasons(season_id,club_id,conference_id,division_id)"
+                                   " VALUES(?,?,?,?)", (s12lc_id, cid, lconf_id, group_ids["A"]))
+            ztext = self.bundled_history_text()
+            lc_rows = parse_lc_group_a12(ztext.splitlines())["md4"] if ztext else []
+            if not lc_rows:  # запасные строки из файла (после MD4), если парсер не нашёл блок
+                lc_rows = [
+                    {"team": "Манчестер Сити", "played": 4, "w": 3, "wo": 0, "po": 0, "l": 1, "gf": 10, "ga": 5, "points": 9, "line": 6808},
+                    {"team": "Реал Мадрид", "played": 4, "w": 2, "wo": 0, "po": 0, "l": 2, "gf": 13, "ga": 12, "points": 6, "line": 6809},
+                    {"team": "Ханойские Фениксы", "played": 4, "w": 1, "wo": 0, "po": 0, "l": 3, "gf": 9, "ga": 13, "points": 3, "line": 6810},
+                    {"team": "Сибирь-2", "played": 4, "w": 1, "wo": 0, "po": 0, "l": 3, "gf": 7, "ga": 9, "points": 3, "line": 6811},
+                ]
+            _actual_name = {r["id"]: r["name"] for r in self.c.execute("SELECT id,name FROM clubs")}
+            for r in lc_rows:
+                cid = by_lower.get(r["team"].lower())
+                if not cid:
+                    continue
+                r = {**r, "team": _actual_name.get(cid, r["team"])}
+                self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note)"
+                               " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (s12lc_id, "A", "Группа A", cid, r["team"], r["played"], r["w"], r["wo"], r["po"],
+                                r["l"], r["gf"], r["ga"], r["points"], "Кубок Чемпионов, сезон 12, группа A, после MD4 (файл истории)"))
+            self._warn("ЗПЛРвсяИстория.txt", 6805, "Кубок Чемпионов (ЛЧ), сезон 12: в файле документирована только группа A (Манчестер Сити, Реал Мадрид — ЗПЛР; Ханойские Фениксы, Сибирь-2 — ПЛР) снапшотами после MD3–MD4; по финальному тексту «Реал» — 3-й в группе (9 очков, 6 матчей), вылет на групповом этапе. Победитель Кубка и остальные матчи плей-офф в файле не указаны — не выдумано. Квалификация ЛЧ «Реала» (2 матча) — соперник в файле не назван.")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('plr_lc_v1','1')")
+        self.c.commit()
+        return True
+
+    def _lc_participants(self):
+        """Участники ЛЧ: 8 от ЗПЛР (победители дивизионов последнего завершённого сезона,
+        далее по силе) и 8 от ПЛР (чемпион, затем по последней таблице/силе)."""
+        def picks_for(league):
+            if league is None:
+                return []
+            lid = league["id"]
+            ordered = []
+            last = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND status='finished' ORDER BY number DESC LIMIT 1", (lid,)).fetchone()
+            champ = None
+            if last:
+                crow = self.c.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final' AND winner_id IS NOT NULL", (last["id"],)).fetchone()
+                champ = crow["winner_id"] if crow else None
+                try:
+                    for t in self.division_tables(last["id"]).values():
+                        for r in t:
+                            if r["club_id"] not in ordered:
+                                ordered.append(r["club_id"])
+                except Exception:
+                    pass
+            if champ and champ not in ordered:
+                ordered.insert(0, champ)
+            elif champ:
+                ordered.remove(champ); ordered.insert(0, champ)
+            rows = self.c.execute(
+                "SELECT c.id, c.strength FROM clubs c JOIN divisions d ON d.id=c.division_id "
+                "WHERE d.league_id=? AND c.active=1 AND c.deleted_at IS NULL ORDER BY c.strength DESC", (lid,)).fetchall()
+            for r in rows:
+                if r["id"] not in ordered:
+                    ordered.append(r["id"])
+            return ordered[:8]
+        return picks_for(self._zplr_league()), picks_for(self._league_by_kind("plr"))
+
+    def _create_champions_season(self, number: int) -> int:
+        """Сезон Кубка Чемпионов: 16 клубов (8+8) в 4 группы по 4, календарь — группы."""
+        self._ensure_plr_and_lc()
+        lc = self._league_by_kind("champions")
+        sid = self.create_season(lc["id"], number, f"Кубок Чемпионов {number}")
+        self.c.execute("DELETE FROM club_seasons WHERE season_id=?", (sid,))
+        conf = self.c.execute("SELECT id FROM conferences WHERE league_id=? ORDER BY id LIMIT 1", (lc["id"],)).fetchone()
+        conf_id = conf["id"] if conf else None
+        groups = self.c.execute("SELECT id,letter FROM divisions WHERE league_id=? ORDER BY letter", (lc["id"],)).fetchall()
+        z8, p8 = self._lc_participants()
+        pool = list(dict.fromkeys(z8 + p8))
+        strengths = {r["id"]: r["strength"] for r in self.c.execute("SELECT id,strength FROM clubs")}
+        pool.sort(key=lambda cid: -strengths.get(cid, 0))
+        snake = [(0, 7, 8, 15), (1, 6, 9, 14), (2, 5, 10, 13), (3, 4, 11, 12)]
+        for gi, idxs in enumerate(snake):
+            if gi >= len(groups):
+                break
+            for ci in idxs:
+                if ci < len(pool):
+                    self.c.execute("INSERT OR IGNORE INTO club_seasons(season_id,club_id,conference_id,division_id)"
+                                   " VALUES(?,?,?,?)", (sid, pool[ci], conf_id, groups[gi]["id"]))
+        self.c.commit()
+        self.build_calendar(sid, "division")
+        return sid
+
+    def start_joint_season(self, number: int) -> dict:
+        """Общий старт сезона №N: ЗПЛР + ПЛР + Кубок Чемпионов одновременно, с календарями.
+        Существующие сезоны с этим номером не трогаются."""
+        self._ensure_plr_and_lc()
+        out = {"number": number}
+        for key, league, fmt in (("zplr", self._zplr_league(), "conference"),
+                                 ("plr", self._league_by_kind("plr"), "single")):
+            if league is None:
+                out[key] = None; out[key + "_created"] = False; continue
+            ex = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (league["id"], number)).fetchone()
+            if ex:
+                out[key] = ex["id"]; out[key + "_created"] = False
+            else:
+                sid = self.create_season(league["id"], number, f"Сезон {number}")
+                self.build_calendar(sid, fmt)
+                out[key] = sid; out[key + "_created"] = True
+        lc = self._league_by_kind("champions")
+        exlc = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (lc["id"], number)).fetchone() if lc else None
+        if exlc:
+            out["champions"] = exlc["id"]; out["champions_created"] = False
+        else:
+            out["champions"] = self._create_champions_season(number)
+            out["champions_created"] = True
+        self.c.commit()
+        return out
 
     def bundled_history_text(self) -> str | None:
         """Текст исторического файла из ресурсов программы (exe) или репозитория (dev)."""

@@ -216,7 +216,14 @@ class LeaguesPage(QWidget):
         b_s4 = QPushButton("Завершить сезон"); b_s4.clicked.connect(self.finish_season)
         b_s5 = QPushButton("Удалить сезон…"); b_s5.setObjectName("Danger"); b_s5.clicked.connect(self.delete_season)
         for w in (self.in_num, self.in_sname, b_s1, QLabel("Формат:"), self.cal_fmt, b_s2, self.start_round_spin, b_s3, b_s4, b_s5): r8.addWidget(w)
-        l7.addLayout(r8); lay.addWidget(c7)
+        l7.addLayout(r8)
+        r9 = QHBoxLayout()
+        self.in_joint_num = _SB(); self.in_joint_num.setRange(1, 100); self.in_joint_num.setValue(14)
+        b_joint = QPushButton("Начать общий сезон в ЗПЛР + ПЛР + ЛЧ"); b_joint.setObjectName("Primary"); b_joint.clicked.connect(self.start_joint)
+        r9.addWidget(QLabel("Общий сезон №:")); r9.addWidget(self.in_joint_num); r9.addWidget(b_joint); r9.addStretch()
+        l7.addLayout(r9)
+        l7.addWidget(muted("Общий старт: один номер сезона сразу в ЗПЛР, ПЛР и Кубке Чемпионов (ЛЧ — 16 клубов: 8 от каждой лиги по итогам прошлого сезона, 4 группы). Календари строятся сразу; уже существующий сезон с этим номером не трогается."))
+        lay.addWidget(c7)
         self.note = muted("ЗПЛР: 40 клубов, 2 конференции × 20, 38 туров, 760 матчей. ПЛР: формат single — 20 клубов, одна таблица, 38 туров. Удаление конференции/дивизиона доступно только для пустых (без клубов).")
         lay.addWidget(self.note); lay.addStretch()
         ctx.register_refresh(self.refresh)
@@ -278,6 +285,10 @@ class LeaguesPage(QWidget):
             fx = conn.execute("SELECT COUNT(*) n FROM fixtures WHERE season_id=?", (sn["id"],)).fetchone()["n"]
             srows.append([sn["number"], sn["name"], sn["status"], played, fx])
         fill_table(self.season_table, srows)
+        _zplr = next((x for x in self.ctx.svc.leagues() if x["kind"] == "zplr"), None)
+        if _zplr:
+            _nums = [x["number"] for x in self.ctx.svc.seasons(_zplr["id"])]
+            if _nums: self.in_joint_num.setValue(max(_nums) + 1)
 
     # ---------- лига ----------
     def _on_league_row(self):
@@ -390,6 +401,28 @@ class LeaguesPage(QWidget):
         self.ctx.changed()
 
     # ---------- сезоны ----------
+    def start_joint(self):
+        n = self.in_joint_num.value()
+        warn = ""
+        zplr = next((x for x in self.ctx.svc.leagues() if x["kind"] == "zplr"), None)
+        if zplr:
+            prev = next((x for x in self.ctx.svc.seasons(zplr["id"]) if x["number"] == n - 1), None)
+            if prev and prev["status"] != "finished":
+                warn = "\n\nВнимание: предыдущий сезон ЗПЛР ещё не завершён — новый начнётся параллельно, текущий можно доиграть позже (сезоны не перезаписываются)."
+        ans = QMessageBox.question(self, "Начать общий сезон",
+            f"Создать сезон №{n} сразу в ЗПЛР, ПЛР и Кубке Чемпионов (ЛЧ) с календарями?{warn}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            out = self.ctx.svc.start_joint_season(n)
+        except Exception as e:
+            return self._err2(e)
+        created = [name for key, name in (("zplr", "ЗПЛР"), ("plr", "ПЛР"), ("champions", "ЛЧ")) if out.get(key + "_created")]
+        QMessageBox.information(self, "Общий сезон",
+            f"Сезон №{n} запущен: создано — {', '.join(created) if created else 'ничего нового (сезоны уже существовали)'}.")
+        self.ctx.reload_leagues(); self.ctx.changed()
+
     def create_season(self):
         lid = self._selected_league_id()
         if not lid: return QMessageBox.warning(self, "Ошибка", "Сначала выберите лигу")

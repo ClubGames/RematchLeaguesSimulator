@@ -384,3 +384,55 @@ def _looks_like_club_pair(a: str, b: str) -> bool:
         if not x or any(ch.isdigit() for ch in x) or len(x.split()) > 4:
             return False
     return True
+
+# ---------- ПЛР и Кубок Чемпионов (ЛЧ): таблицы из файла пользователя ----------
+def _clean_plr_team(name: str) -> str:
+    """«ФК ПТУ» -> «ПТУ» (осторожно: resolve_club_name срезал бы первую «Ф» у «Феникса»)."""
+    n = name.strip().strip("«»\"")
+    n = re.sub(r"^ФК\s+", "", n).strip()
+    return ALIASES.get(n, n)
+
+def parse_plr_snapshot_blocks(lines):
+    """Блоки таблиц ПЛР из файла: подряд идущие табличные строки, разделённые пустыми
+    строками/текстом. Возвращает список блоков [{played, rows:[{team,...}]}] в порядке файла.
+    В файле пользователя — снапшоты после туров 1–5 сезона (своя нумерация «сезон 4»)
+    и обсуждённая в рассуждениях итоговая таблица предыдущего сезона (парсятся не все строки)."""
+    text = "\n".join(lines)
+    parsed = parse_file(text)
+    blocks, cur = [], []
+    for r in parsed["tables"]:
+        if cur and r["line"] - cur[-1]["line"] > 4:
+            blocks.append(cur); cur = []
+        cur.append(r)
+    if cur:
+        blocks.append(cur)
+    out = []
+    for b in blocks:
+        if len(b) < 5:
+            continue  # огрызки обсуждения финальной таблицы прошлого сезона — не снапшот
+        rows = []
+        for r in b:
+            rows.append({"team": _clean_plr_team(r["team"]), "played": r["played"], "w": r["w"],
+                         "wo": r["wo"], "po": r["po"], "l": r["l"], "gf": r["gf"], "ga": r["ga"],
+                         "points": r["points"], "line": r["line"]})
+        out.append({"played": b[0]["played"], "rows": rows})
+    return out
+
+def parse_lc_group_a12(lines):
+    """Кубок Чемпионов (ЛЧ), сезон 12, группа A: снапшоты после MD3 и MD4 из файла.
+    Возвращает {'md3': [...], 'md4': [...]} (пустые списки, если не нашлось)."""
+    result = {"md3": [], "md4": []}
+    for tag, key in (("ПОСЛЕ MD3", "md3"), ("ПОСЛЕ MD4", "md4")):
+        start = _find(lines, f"КУБОК ЧЕМПИОНОВ. СЕЗОН 12. ГРУППА A. {tag}")
+        if start < 0:
+            continue
+        rows = []
+        for i in range(start, min(start + 14, len(lines))):
+            tm = TABLE_ROW_RE.match(lines[i].replace("\t", " ").strip())
+            if tm and "Команда" not in lines[i]:
+                c = tm.groups()
+                rows.append({"team": _clean_plr_team(c[0].strip()), "played": int(c[1]), "w": int(c[2]),
+                             "wo": int(c[3]), "po": int(c[4]), "l": int(c[5]), "gf": int(c[6]),
+                             "ga": int(c[7]), "points": int(c[9]), "line": i + 1})
+        result[key] = rows
+    return result

@@ -16,11 +16,14 @@ def table_widget(headers: list[str]) -> QTableWidget:
     t.setHorizontalHeaderLabels(headers)
     hdr = t.horizontalHeader()
     hdr.setStretchLastSection(False)
-    wide = {"Команда", "Клуб", "Игрок", "Матч", "Дивизион", "Лига", "Лидер", "Рекорд", "Значение", "Название"}
+    wide = {"Команда", "Клуб", "Игрок", "Матч", "Дивизион", "Лига", "Лидер", "Рекорд", "Значение", "Название", "Матчей сыграно"}
+    widths = {"Формат календаря": 175, "Дивизионов": 105, "Клубов": 105, "Календарь": 95, "Чемпион": 170, "Тип": 130, "Счёт": 90, "Голы": 70, "Пасы": 70, "Сейвы": 80, "Пропущено": 110}
     _stretch_col = None
     for c, h in enumerate(headers):
         hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive)
-        if h in wide:
+        if h in widths:
+            t.setColumnWidth(c, widths[h])
+        elif h in wide:
             t.setColumnWidth(c, 330)
             if _stretch_col is None: _stretch_col = c
         elif h in ("Форма", "Тип", "Статус", "Позиция", "Страна", "Конференция"): t.setColumnWidth(c, 150)

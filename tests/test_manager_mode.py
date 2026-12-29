@@ -127,11 +127,11 @@ def test_old_6_7_database_migrates_back_to_12_13(tmp_path):
     conn = connect(tmp_path / "old.db"); lid = seed_zplr(conn); s = Service(conn)
     s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
     # имитация старой базы: 12->6, 13->7 со старыми именами (оболочку сезона 7 убираем, как в старой базе её не было)
-    _sh7 = conn.execute("SELECT id FROM seasons WHERE number=7").fetchone()[0]
+    _sh7 = conn.execute("SELECT id FROM seasons WHERE league_id=? AND number=7", (lid,)).fetchone()[0]
     conn.execute("DELETE FROM club_seasons WHERE season_id=?", (_sh7,))
     conn.execute("DELETE FROM seasons WHERE id=?", (_sh7,))
-    conn.execute("UPDATE seasons SET number=6, name='Сезон 6 (исторический импорт; в файле — сезон 12)' WHERE number=12")
-    conn.execute("UPDATE seasons SET number=7, name='Сезон 7 (текущий; в файле — сезон 13)' WHERE number=13")
+    conn.execute("UPDATE seasons SET number=6, name='Сезон 6 (исторический импорт; в файле — сезон 12)' WHERE league_id=? AND number=12", (lid,))
+    conn.execute("UPDATE seasons SET number=7, name='Сезон 7 (текущий; в файле — сезон 13)' WHERE league_id=? AND number=13", (lid,))
     conn.commit()
     assert s.ensure_bundled_history() is False  # уже импортировано, но миграция номеров обязана отработать
     seasons = {x["number"]: x for x in s.seasons(lid)}
@@ -156,8 +156,9 @@ def test_canon_squads_replace_seed_fictional(tmp_path):
     real_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (real,))]
     assert "Амато" in real_names and "Кокос" in real_names and "Ugly" not in real_names
     # у каждого клуба ЗПЛР есть игроки (минимум 4 — у Лейпцига Ugly ушёл в «Сити»)
-    few = conn.execute("SELECT c.name, COUNT(p.id) n FROM clubs c LEFT JOIN players p ON p.club_id=c.id "
-                       "WHERE c.deleted_at IS NULL GROUP BY c.id HAVING n<4").fetchall()
+    few = conn.execute("SELECT c.name, COUNT(p.id) n FROM clubs c JOIN divisions d ON d.id=c.division_id "
+                       "LEFT JOIN players p ON p.club_id=c.id "
+                       "WHERE c.deleted_at IS NULL AND d.league_id=? GROUP BY c.id HAVING n<4", (lid,)).fetchall()
     assert few == []
     # статистика сезона 12 офсетами: Ugly 48/106/13, Роуэн 46/49/14
     s12 = [x for x in s.seasons(lid) if x["number"] == 12][0]["id"]
