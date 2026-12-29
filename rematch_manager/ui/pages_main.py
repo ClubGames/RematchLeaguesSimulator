@@ -30,8 +30,8 @@ class DashboardPage(QWidget):
         lay.addLayout(row, 1)
         self.import_card, il = card("История лиги ещё не загружена")
         self.import_card.setStyleSheet("QFrame#Card { border: 1px solid #059669; }")
-        il.addWidget(muted("Загрузите историю ЗПЛР из файла «ЗПЛРвсяИстория.txt»: появятся завершённый сезон 6 (в файле — сезон 12) и актуальный сезон 7 (в файле — сезон 13) с текущего момента после 28-го тура. Управляемый клуб по умолчанию — Манчестер Сити."))
-        b_imp = QPushButton("Импортировать историю ЗПЛР (сезоны 6–7)…"); b_imp.setObjectName("Primary"); b_imp.clicked.connect(self.import_history)
+        il.addWidget(muted("Загрузите историю ЗПЛР из файла «ЗПЛРвсяИстория.txt»: появятся завершённый сезон 12 и актуальный сезон 13 с текущего момента после 28-го тура. Управляемый клуб по умолчанию — Манчестер Сити."))
+        b_imp = QPushButton("Импортировать историю ЗПЛР (сезоны 12–13)…"); b_imp.setObjectName("Primary"); b_imp.clicked.connect(self.import_history)
         il.addWidget(b_imp)
         lay.addWidget(self.import_card)
         self.div_tables_holder = QVBoxLayout(); lay.addLayout(self.div_tables_holder, 1)
@@ -441,12 +441,12 @@ class HistoryPage(QWidget):
         c2, l2 = card("Импорт и экспорт истории")
         row = QHBoxLayout()
         b1 = QPushButton("Импортировать .txt (общий парсер)"); b1.clicked.connect(self.do_import)
-        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 6–7 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
+        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 12–13 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
         b2 = QPushButton("Экспорт JSON"); b2.clicked.connect(self.export_json)
         b3 = QPushButton("Экспорт CSV"); b3.clicked.connect(self.export_csv)
         for b in (b1, b4, b2, b3): row.addWidget(b)
         row.addStretch(); l2.addLayout(row)
-        l2.addWidget(muted("Импорт сезонов 6–7: сезон 6 — завершённый (в файле «сезон 12», чемпион «Манчестер Сити»), сезон 7 — актуальный момент после 28-го тура (в файле «сезон 13»), продолжение с 29-го тура."))
+        l2.addWidget(muted("Импорт сезонов 12–13: сезон 12 — завершённый (чемпион «Манчестер Сити»), сезон 13 — актуальный момент после 28-го тура, продолжение с 29-го тура."))
         lay.addWidget(c2)
         self.warnings_view = __import__("PySide6.QtWidgets", fromlist=["QPlainTextEdit"]).QPlainTextEdit()
         self.warnings_view.setReadOnly(True); self.warnings_view.setPlaceholderText("Предупреждения импорта появятся здесь…")
@@ -566,11 +566,11 @@ class HistoryPage(QWidget):
         try:
             r = self.ctx.svc.import_history_12_13(text, Path(fn).name)
             if r.get("already"):
-                QMessageBox.information(self, "Импорт", "Сезоны 6–7 уже импортированы ранее (импорт идемпотентен).")
+                QMessageBox.information(self, "Импорт", "Сезоны 12–13 уже импортированы ранее (импорт идемпотентен).")
             else:
                 QMessageBox.information(self, "Импорт завершён",
-                    f"Сезон 6 (в файле — 12): строк итоговых таблиц {r.get('season12_table_rows')}, матчей плей-офф {r.get('season12_playoff_matches')}. Чемпион — Манчестер Сити.\n"
-                    f"Сезон 7 (в файле — 13, текущий): старт с 29-го тура, офсеты дивизиона A: {r.get('season13_divA_offsets')} клубов, управляемый клуб — Манчестер Сити.\n"
+                    f"Сезон 12: строк итоговых таблиц {r.get('season12_table_rows')}, матчей плей-офф {r.get('season12_playoff_matches')}. Чемпион — Манчестер Сити.\n"
+                    f"Сезон 13 (текущий): старт с 29-го тура, офсеты дивизиона A: {r.get('season13_divA_offsets')} клубов, управляемый клуб — Манчестер Сити.\n"
                     "Чего нет в файле (сезоны 2–5, туры 1–26 сезона 7 кроме таблицы A, таблицы B–H после 28) — см. предупреждения ниже; ничего не выдумано.")
         except Exception as e: _err(self, e)
         self.ctx.reload_seasons(); self.ctx.changed()

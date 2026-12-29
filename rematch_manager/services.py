@@ -513,20 +513,53 @@ class Service:
                 minute += 15.0
         return self._persist_match(season_id, None, res, "league" if stage == "regular" else "playoff", stage, rnd, lineups_h, lineups_a, external=True)
 
+
+    def _fix_season_numbers_12_13(self) -> bool:
+        """Номера сезонов — как в файле пользователя: 12 (завершён) и 13 (текущий).
+        Ранее ошибочно перенуметовывались в 6/7; базы с такой нумерацией возвращаем обратно.
+        Мигрирует только импортированную пару сезонов, чужие сезоны 6/7 не трогает."""
+        changed = False
+        def migrate(old_row, new_number, new_name):
+            nonlocal changed
+            ex = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?",
+                                (old_row["league_id"], new_number)).fetchone()
+            if ex: return
+            self.c.execute("UPDATE seasons SET number=?, name=? WHERE id=?",
+                           (new_number, new_name, old_row["id"]))
+            changed = True
+        # 1) по старым именам импортированных сезонов («...в файле — сезон 12/13»)
+        for old_n, new_n, new_name, marker in ((6, 12, "Сезон 12", "%сезон 12%"),
+                                               (7, 13, "Сезон 13 (текущий)", "%сезон 13%")):
+            for r in self.c.execute("SELECT * FROM seasons WHERE number=? AND name LIKE ?", (old_n, marker)).fetchall():
+                migrate(r, new_n, new_name)
+        # 2) запасной вариант: импортированная пара 6/7 (флаг импорта + старт с 29-го тура + офсеты/таблицы)
+        if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
+            for old_n, new_n, new_name in ((6, 12, "Сезон 12"), (7, 13, "Сезон 13 (текущий)")):
+                r = self.c.execute("SELECT * FROM seasons WHERE number=?", (old_n,)).fetchone()
+                if not r: continue
+                if old_n == 6:
+                    ok = self.c.execute("SELECT COUNT(*) n FROM historical_tables WHERE season_id=?", (r["id"],)).fetchone()["n"] >= 40
+                else:
+                    ok = (self.season_start_round(r["id"]) == 29
+                          or self.c.execute("SELECT COUNT(*) n FROM season_offsets WHERE season_id=?", (r["id"],)).fetchone()["n"] > 0)
+                if ok: migrate(r, new_n, new_name)
+        if changed:
+            for old_t, new_t in (("Сезон 6 (в файле — сезон 12)", "Сезон 12"),
+                                 ("Сезон 7 (в файле — сезон 13)", "Сезон 13"),
+                                 ("Сезон 7 тур", "Сезон 13 тур"), ("Сезон 7:", "Сезон 13:")):
+                self.c.execute("UPDATE import_warnings SET message=REPLACE(message, ?, ?) WHERE message LIKE '%Сезон 6%' OR message LIKE '%Сезон 7%'", (old_t, new_t))
+            self.c.commit()
+        return changed
+
     def import_history_12_13(self, text: str, source_name: str = "ЗПЛРвсяИстория.txt") -> dict:
         """Импорт сезонов 12–13 из исторического файла. Идемпотентно (флаг в settings).
         Ничего не выдумывает: отсутствующие в файле данные помечаются предупреждениями."""
         from .history_import import (parse_final_tables_12, parse_playoff_results_12, clean_winner,
                                      parse_divA_after28, parse_city_stats_table, resolve_club_name)
-        # перенумеровка под историю пользователя: файл «сезон 12» -> программа сезон 6, файл «сезон 13» -> сезон 7 (текущий)
-        for old_n, new_n in ((12, 6), (13, 7)):
-            ex_old = self.c.execute("SELECT id FROM seasons WHERE number=?", (old_n,)).fetchone()
-            ex_new = self.c.execute("SELECT id FROM seasons WHERE number=?", (new_n,)).fetchone()
-            if ex_old and not ex_new:
-                self.c.execute("UPDATE seasons SET number=? WHERE id=?", (new_n, ex_old["id"]))
-        self.c.commit()
+        # номера сезонов — как в файле пользователя: 12 и 13 (без перенумеровки)
+        self._fix_season_numbers_12_13()
         if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
-            return {"already": True, "renumbered": "6/7"}
+            return {"already": True, "seasons": "12/13"}
         league = self.c.execute("SELECT * FROM leagues WHERE kind='zplr' ORDER BY id LIMIT 1").fetchone() \
             or self.c.execute("SELECT * FROM leagues WHERE name LIKE '%ЗПЛР%' ORDER BY id LIMIT 1").fetchone()
         if league is None: raise ValueError("Лига ЗПЛР не найдена в базе")
@@ -535,9 +568,9 @@ class Service:
             self._warn(source_name, line_no, msg); summary["warnings"] += 1
 
         # --- сезон 12: завершён, итоговые таблицы + плей-офф ---
-        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=6", (lid,)).fetchone()
+        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=12", (lid,)).fetchone()
         if s12 is None:
-            s12_id = self.create_season(lid, 6, "Сезон 6 (исторический импорт; в файле — сезон 12)")
+            s12_id = self.create_season(lid, 12, "Сезон 12")
         else:
             s12_id = s12["id"]
         self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (s12_id,))
@@ -587,12 +620,12 @@ class Service:
                 self.c.execute("INSERT INTO tie_matches(tie_id,match_id,leg_no) VALUES(?,?,1)", (tie_id, mid))
                 imported_po += 1
         summary["season12_playoff_matches"] = imported_po
-        warn(7043, "Сезон 6 (в файле — сезон 12): в самом файле указано, что точные данные — только по «Реалу», остальные таблицы/результаты — реалистичная симуляция того чата. Импортировано как есть.")
+        warn(7043, "Сезон 12: в самом файле указано, что точные данные — только по «Реалу», остальные таблицы/результаты — реалистичная симуляция того чата. Импортировано как есть.")
 
         # --- сезон 13: текущий момент после 28 туров, старт с 29-го ---
-        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=7", (lid,)).fetchone()
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (lid,)).fetchone()
         if s13 is None:
-            s13_id = self.create_season(lid, 7, "Сезон 7 (текущий; в файле — сезон 13)")
+            s13_id = self.create_season(lid, 13, "Сезон 13 (текущий)")
             self.build_calendar(s13_id, "conference")
         else:
             s13_id = s13["id"]
@@ -608,8 +641,8 @@ class Service:
                                (s13_id, "A", "Альбион", cid, row["team"], row["played"], row["w"], row["wo"], row["po"], row["l"], row["gf"], row["ga"], row["points"], f"Строка {row['line']} файла (после 28 туров)"))
         summary["season13_divA_offsets"] = len(divA)
         if not divA:
-            warn(None, "Сезон 7: таблица дивизиона A после 28 туров в файле не найдена")
-        warn(7851, "Сезон 7 (в файле — сезон 13): в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
+            warn(None, "Сезон 13: таблица дивизиона A после 28 туров в файле не найдена")
+        warn(7851, "Сезон 13: в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
         warn(None, "Сезоны 2–11: в предоставленном файле нет явных границ сезонов (есть старт сезона 1 и подробные туры без номеров сезонов, затем сразу сезон 12). Границы и итоги сезонов 7–11 из этого файла восстановить невозможно — ничего не выдумано. Если есть отдельные файлы таблиц по сезонам (в тексте упоминаются ZPLR_season12_tables_*.txt и т.п.), положите их в репозиторий — импортируем.")
         # игроки «Сити» в сезоне 13 (состав из файла, incl. Ivan Ugly)
         city_id = self._club_by_name("Манчестер Сити")
@@ -656,7 +689,7 @@ class Service:
             fx = self.c.execute("SELECT * FROM fixtures WHERE season_id=? AND round=? AND ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?))",
                                 (s13_id, rnd, hid, aid, aid, hid)).fetchone()
             if fx is None:
-                warn(None, f"Сезон 7 тур {rnd}: пара {hname}—{aname} из файла не совпала с календарём программы; сохранён исторический внешний матч.")
+                warn(None, f"Сезон 13 тур {rnd}: пара {hname}—{aname} из файла не совпала с календарём программы; сохранён исторический внешний матч.")
                 lh0 = self.auto_lineup(hid); la0 = self.auto_lineup(aid)
                 if hid == city_id or aid == city_id:
                     comp = ["Дзанетти", "Ферран", "Ugly"] if rnd == 27 else ["Пирс", "Вейн", "Ugly"]
@@ -819,8 +852,12 @@ class Service:
         return None
 
     def ensure_bundled_history(self) -> bool:
-        """Автозагрузка истории при первом запуске: сезоны 6–7 уже «вшиты» в программу,
+        """Автозагрузка истории при первом запуске: сезоны 12–13 уже «вшиты» в программу,
         пользователю ничего импортировать не нужно. Идемпотентно."""
+        try:
+            self._fix_season_numbers_12_13()
+        except Exception:
+            pass
         if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
             return False
         text = self.bundled_history_text()

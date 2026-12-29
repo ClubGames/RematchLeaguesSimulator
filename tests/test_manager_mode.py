@@ -82,12 +82,12 @@ def test_import_history_12_13(tmp_path):
     r = s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
     assert not r.get("already") and r["season12_table_rows"] == 40 and r["season13_start_round"] == 29
     seasons = {x["number"]: x for x in s.seasons(lid)}
-    # перенумеровка под историю пользователя: файл «сезон 12» -> 6, файл «сезон 13» (текущий) -> 7
-    assert seasons[6]["status"] == "finished" and seasons[7]["status"] == "active"
-    assert 12 not in seasons and 13 not in seasons
-    champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[6]["id"],)).fetchone()
+    # номера сезонов — как в файле пользователя: сезон 12 завершён, сезон 13 текущий
+    assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
+    assert 6 not in seasons and 7 not in seasons
+    champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[12]["id"],)).fetchone()
     assert conn.execute("SELECT name FROM clubs WHERE id=?", (champ[0],)).fetchone()[0] == "Манчестер Сити"
-    s13 = seasons[7]["id"]
+    s13 = seasons[13]["id"]
     assert s.season_start_round(s13) == 29 and s.next_round(s13) == 29
     divA = [t for n, t in s.division_tables(s13).items() if "A" in n][0]
     city = next(r for r in divA if r["club_id"] == s._club_by_name("Манчестер Сити"))
@@ -108,5 +108,22 @@ def test_bundled_history_autoloads(tmp_path):
     conn = connect(tmp_path / "auto.db"); lid = seed_zplr(conn); s = Service(conn)
     assert s.ensure_bundled_history() is True
     nums = [x["number"] for x in s.seasons(lid)]
-    assert 6 in nums and 7 in nums
+    assert 12 in nums and 13 in nums
     assert s.ensure_bundled_history() is False  # повторно — no-op
+
+def test_old_6_7_database_migrates_back_to_12_13(tmp_path):
+    """Базы, созданные ошибочной версией с сезонами 6/7, сами возвращаются к 12/13."""
+    src = Path(__file__).parent.parent / "ЗПЛРвсяИстория.txt"
+    if not src.exists(): pytest.skip("нет исторического файла")
+    conn = connect(tmp_path / "old.db"); lid = seed_zplr(conn); s = Service(conn)
+    s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
+    # имитация старой базы: 12->6, 13->7 со старыми именами
+    conn.execute("UPDATE seasons SET number=6, name='Сезон 6 (исторический импорт; в файле — сезон 12)' WHERE number=12")
+    conn.execute("UPDATE seasons SET number=7, name='Сезон 7 (текущий; в файле — сезон 13)' WHERE number=13")
+    conn.commit()
+    assert s.ensure_bundled_history() is False  # уже импортировано, но миграция номеров обязана отработать
+    seasons = {x["number"]: x for x in s.seasons(lid)}
+    assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
+    assert 6 not in seasons and 7 not in seasons
+    assert seasons[12]["name"] == "Сезон 12"
+    assert s.season_start_round(seasons[13]["id"]) == 29 and s.next_round(seasons[13]["id"]) == 29

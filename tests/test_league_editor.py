@@ -89,6 +89,6 @@ def test_import_sets_default_season(tmp_path):
     if not src.exists(): pytest.skip("нет исторического файла")
     conn = connect(tmp_path / "d.db"); lid = seed_zplr(conn); s = Service(conn)
     s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
-    s7 = [x for x in s.seasons(lid) if x["number"] == 7][0]
+    s7 = [x for x in s.seasons(lid) if x["number"] == 13][0]
     last = conn.execute("SELECT value FROM settings WHERE key='last_season_id'").fetchone()
     assert last is not None and int(last["value"]) == s7["id"]
