@@ -30,10 +30,20 @@ class DashboardPage(QWidget):
         lay.addLayout(row, 1)
         self.import_card, il = card("История лиги ещё не загружена")
         self.import_card.setStyleSheet("QFrame#Card { border: 1px solid #059669; }")
-        il.addWidget(muted("Загрузите историю ЗПЛР из файла «ЗПЛРвсяИстория.txt»: появятся завершённый сезон 12 и актуальный сезон 13 с текущего момента после 28-го тура. Управляемый клуб по умолчанию — Манчестер Сити."))
-        b_imp = QPushButton("Импортировать историю ЗПЛР (сезоны 12–13)…"); b_imp.setObjectName("Primary"); b_imp.clicked.connect(self.import_history)
+        il.addWidget(muted("История лиги уже вшита в программу (сезоны 7–13) и загружается сама при запуске. Кнопка ниже — только для повторного ручного импорта из файла «ЗПЛРвсяИстория.txt». Управляемый клуб по умолчанию — Манчестер Сити (меняется в карточке «Мой клуб» выше)."))
+        b_imp = QPushButton("Импортировать историю ЗПЛР из файла (сезоны 7–13)…"); b_imp.setObjectName("Primary"); b_imp.clicked.connect(self.import_history)
         il.addWidget(b_imp)
         lay.addWidget(self.import_card)
+        self.myclub_card, ml = card("Мой клуб (управляемый)")
+        mrow = QHBoxLayout()
+        self.club_combo = QComboBox()
+        b_apply = QPushButton("Сменить управляемый клуб"); b_apply.setObjectName("Primary"); b_apply.clicked.connect(self.set_myclub)
+        b_next = QPushButton("Симулировать мой следующий матч"); b_next.clicked.connect(self.sim_myclub_next)
+        b_cal = QPushButton("Календарь и ручной ввод результатов…"); b_cal.clicked.connect(self.goto_calendar)
+        for w in (QLabel("Клуб:"), self.club_combo, b_apply, b_next, b_cal): mrow.addWidget(w)
+        mrow.addStretch(); ml.addLayout(mrow)
+        self.myclub_info = muted("—"); ml.addWidget(self.myclub_info)
+        lay.addWidget(self.myclub_card)
         self.div_tables_holder = QVBoxLayout(); lay.addLayout(self.div_tables_holder, 1)
         ctx.register_refresh(self.refresh)
 
@@ -46,9 +56,53 @@ class DashboardPage(QWidget):
         except Exception as e: return _err(self, e)
         self.ctx.reload_seasons(); self.ctx.changed()
 
+    def set_myclub(self):
+        cid = self.club_combo.currentData()
+        if not cid: return
+        self.ctx.svc.set_controlled_club(cid)
+        QMessageBox.information(self, "Мой клуб", "Управляемый клуб изменён: остальные клубы теперь ведёт ИИ, этот — вы. "
+            "Трансферы вашего клуба — в разделе «Составы», результаты вручную — в «Календаре».")
+        self.ctx.changed()
+
+    def sim_myclub_next(self):
+        sid = self.ctx.season_id(); cid = self.ctx.svc.controlled_club_id()
+        if not sid or not cid: return QMessageBox.warning(self, "Ошибка", "Сначала выберите управляемый клуб выше.")
+        try:
+            self.ctx.svc.simulate_club_next(sid, cid)
+            QMessageBox.information(self, "Матч", "Симулирован следующий матч вашего клуба.")
+        except Exception as e: _err(self, e)
+        self.ctx.changed()
+
+    def goto_calendar(self):
+        try: self.ctx.win.nav_buttons[4].click()
+        except Exception: pass
+
     def refresh(self):
         imported = self.ctx.conn.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone()
         self.import_card.setVisible(not imported)
+        # карточка «Мой клуб»: список клубов + текущий управляемый + ближайший матч
+        _cur = self.club_combo.currentData()
+        self.club_combo.blockSignals(True); self.club_combo.clear()
+        for _r in self.ctx.conn.execute("SELECT id,name FROM clubs WHERE deleted_at IS NULL ORDER BY name"):
+            self.club_combo.addItem(_r["name"], _r["id"])
+        self.club_combo.blockSignals(False)
+        _ctrl = self.ctx.svc.controlled_club_id()
+        for _i in range(self.club_combo.count()):
+            if self.club_combo.itemData(_i) == (_ctrl or _cur):
+                self.club_combo.setCurrentIndex(_i); break
+        if _ctrl:
+            _nm = {r["id"]: r["name"] for r in self.ctx.conn.execute("SELECT id,name FROM clubs")}
+            _txt = f"Сейчас вы руководите: {_nm.get(_ctrl, '?')} · Бюджет: ${self.ctx.svc.club_budget(_ctrl):,}"
+            _sid0 = self.ctx.season_id()
+            if _sid0:
+                _fx = self.ctx.svc.next_fixture_for_club(_sid0, _ctrl)
+                if _fx:
+                    _txt += f" · Следующий матч: тур {_fx['round']} — {_nm.get(_fx['home_id'], '?')} vs {_nm.get(_fx['away_id'], '?')}"
+                else:
+                    _txt += " · Ближайших матчей нет (регулярка завершена)"
+            self.myclub_info.setText(_txt)
+        else:
+            self.myclub_info.setText("Управляемый клуб не выбран: выберите клуб выше и нажмите «Сменить управляемый клуб».")
         sid = self.ctx.season_id()
         if not sid:
             self.lbl_league.setText("Нет лиги"); self.lbl_season.setText("Нет сезона"); return
@@ -441,12 +495,12 @@ class HistoryPage(QWidget):
         c2, l2 = card("Импорт и экспорт истории")
         row = QHBoxLayout()
         b1 = QPushButton("Импортировать .txt (общий парсер)"); b1.clicked.connect(self.do_import)
-        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 12–13 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
+        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 7–13 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
         b2 = QPushButton("Экспорт JSON"); b2.clicked.connect(self.export_json)
         b3 = QPushButton("Экспорт CSV"); b3.clicked.connect(self.export_csv)
         for b in (b1, b4, b2, b3): row.addWidget(b)
         row.addStretch(); l2.addLayout(row)
-        l2.addWidget(muted("Импорт сезонов 12–13: сезон 12 — завершённый (чемпион «Манчестер Сити»), сезон 13 — актуальный момент после 28-го тура, продолжение с 29-го тура."))
+        l2.addWidget(muted("История лиги: сезоны 7–11 — исторические оболочки (в файле нет их таблиц и результатов — ничего не выдумано, см. предупреждения), сезон 12 — завершённый полностью (чемпион «Манчестер Сити»), сезон 13 — текущий момент после 28-го тура, продолжение с 29-го тура. Если в папку data программы положить файлы ZPLR_S13.txt и ZPLR_S13_stats.txt, они внесутся автоматически при следующем запуске."))
         lay.addWidget(c2)
         self.warnings_view = __import__("PySide6.QtWidgets", fromlist=["QPlainTextEdit"]).QPlainTextEdit()
         self.warnings_view.setReadOnly(True); self.warnings_view.setPlaceholderText("Предупреждения импорта появятся здесь…")
@@ -529,8 +583,21 @@ class HistoryPage(QWidget):
                 w = QWidget(); wl = QVBoxLayout(w); wl.addWidget(note); wl.addWidget(t)
                 self.tabs.addTab(w, f"Дивизион {letter} «{dname}»")
         else:
-            tables = self.ctx.svc.division_tables(season_id)
-            if tables:
+            _has_matches = conn.execute("SELECT COUNT(*) n FROM matches WHERE season_id=?", (season_id,)).fetchone()["n"]
+            _has_offsets = conn.execute("SELECT COUNT(*) n FROM season_offsets WHERE season_id=?", (season_id,)).fetchone()["n"]
+            _shell = sn["status"] == "finished" and not _has_matches and not _has_offsets
+            if _shell:
+                w = QWidget(); wl = QVBoxLayout(w)
+                wl.addWidget(muted(f"Сезон {sn['number']}: в предоставленном файле «ЗПЛРвсяИстория.txt» нет таблиц и результатов этого сезона — ничего не выдумано. "
+                                   "В файле есть только фрагменты (например, по сезону 11: «Брайтон» — дивизион B, 4-е место, 27 очков). "
+                                   "Если пришлёте таблицы/результаты этого сезона — внесутся как есть. Полностью в программе: сезон 12 и текущий сезон 13."))
+                self.tabs.addTab(w, "О сезоне")
+                tables = {}
+            else:
+                tables = self.ctx.svc.division_tables(season_id)
+            if _shell:
+                pass
+            elif tables:
                 for divname, tab in tables.items():
                     t = table_widget(headers + ["Форма"])
                     fill_table(t, [[r["place"], names.get(r["club_id"], "?"), r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"], r["gd"], r["points"], "-".join(r["form"])] for r in tab])

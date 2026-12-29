@@ -60,16 +60,17 @@ class MainWindow(QMainWindow):
         self.conn = connect(self.db_path)
         self.svc = Service(self.conn)
         seed_zplr(self.conn)  # стартовая конфигурация ЗПЛР; идемпотентно
-        # сезон 1 для ЗПЛР, если ещё нет
-        lid = self.conn.execute("SELECT id FROM leagues ORDER BY id LIMIT 1").fetchone()["id"]
-        if not self.svc.seasons(lid):
-            sid = self.svc.create_season(lid, 1, "Сезон 1")
-            self.svc.build_calendar(sid, "conference")
-        # история лиги (сезоны 12–13) вшита в программу и загружается сама при первом запуске
+        # история лиги вшита в программу (сезоны 7–13) и загружается сама при первом запуске;
+        # «Сезон 1» автоматически НЕ создаём — история начинается с сезона 7
         try:
             self.svc.ensure_bundled_history()
         except Exception:
             pass
+        lid = self.conn.execute("SELECT id FROM leagues WHERE kind='zplr' ORDER BY id LIMIT 1").fetchone()
+        lid = lid["id"] if lid else self.conn.execute("SELECT id FROM leagues ORDER BY id LIMIT 1").fetchone()["id"]
+        if not self.svc.seasons(lid):
+            sid = self.svc.create_season(lid, 7, "Сезон 7")
+            self.svc.build_calendar(sid, "conference")
         self.setStyleSheet(QSS)
         root = QWidget(); self.setCentralWidget(root)
         lay = QHBoxLayout(root); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)

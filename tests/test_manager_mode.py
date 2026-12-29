@@ -82,9 +82,10 @@ def test_import_history_12_13(tmp_path):
     r = s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
     assert not r.get("already") and r["season12_table_rows"] == 40 and r["season13_start_round"] == 29
     seasons = {x["number"]: x for x in s.seasons(lid)}
-    # номера сезонов — как в файле пользователя: сезон 12 завершён, сезон 13 текущий
+    # структура истории: сезоны 7–11 — оболочки (finished), 12 завершён, 13 текущий; сезона 1 нет
     assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
-    assert 6 not in seasons and 7 not in seasons
+    assert all(seasons[n]["status"] == "finished" for n in (7, 8, 9, 10, 11))
+    assert 1 not in seasons and 6 not in seasons
     champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[12]["id"],)).fetchone()
     assert conn.execute("SELECT name FROM clubs WHERE id=?", (champ[0],)).fetchone()[0] == "Манчестер Сити"
     s13 = seasons[13]["id"]
@@ -95,8 +96,8 @@ def test_import_history_12_13(tmp_path):
     ugly = conn.execute("SELECT * FROM players WHERE last_name='Ugly'").fetchone()
     assert ugly is not None and ugly["club_id"] == s._club_by_name("Манчестер Сити")
     stats = {p["name"]: p for p in s.player_stats(s13)}
-    assert stats["Иван Ugly"]["goals"] == 79 and stats["Иван Ugly"]["matches"] == 35
-    assert conn.execute("SELECT COUNT(*) n FROM matches WHERE stage='historical'").fetchone()["n"] == 2
+    assert stats["Иван Ugly"]["goals"] == 57 and stats["Иван Ugly"]["matches"] == 28  # по ZPLR_S13_stats (актуальная статистика сезона 13)
+    assert conn.execute("SELECT COUNT(*) n FROM matches WHERE stage='historical'").fetchone()["n"] >= 560  # все матчи туров 1–28 из ZPLR_S13
     assert s.controlled_club_id() == s._club_by_name("Манчестер Сити")
     # идемпотентность
     assert s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore")).get("already")
@@ -117,13 +118,50 @@ def test_old_6_7_database_migrates_back_to_12_13(tmp_path):
     if not src.exists(): pytest.skip("нет исторического файла")
     conn = connect(tmp_path / "old.db"); lid = seed_zplr(conn); s = Service(conn)
     s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
-    # имитация старой базы: 12->6, 13->7 со старыми именами
+    # имитация старой базы: 12->6, 13->7 со старыми именами (оболочку сезона 7 убираем, как в старой базе её не было)
+    _sh7 = conn.execute("SELECT id FROM seasons WHERE number=7").fetchone()[0]
+    conn.execute("DELETE FROM club_seasons WHERE season_id=?", (_sh7,))
+    conn.execute("DELETE FROM seasons WHERE id=?", (_sh7,))
     conn.execute("UPDATE seasons SET number=6, name='Сезон 6 (исторический импорт; в файле — сезон 12)' WHERE number=12")
     conn.execute("UPDATE seasons SET number=7, name='Сезон 7 (текущий; в файле — сезон 13)' WHERE number=13")
     conn.commit()
     assert s.ensure_bundled_history() is False  # уже импортировано, но миграция номеров обязана отработать
     seasons = {x["number"]: x for x in s.seasons(lid)}
     assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
-    assert 6 not in seasons and 7 not in seasons
+    assert 6 not in seasons
+    assert seasons[7]["status"] == "finished"  # оболочка сезона 7 пересоздана миграцией
     assert seasons[12]["name"] == "Сезон 12"
     assert s.season_start_round(seasons[13]["id"]) == 29 and s.next_round(seasons[13]["id"]) == 29
+
+def test_canon_squads_replace_seed_fictional(tmp_path):
+    """После импорта в составах — канонические игроки из файла пользователя, сид-игроки убраны."""
+    src = Path(__file__).parent.parent / "ЗПЛРвсяИстория.txt"
+    if not src.exists(): pytest.skip("нет исторического файла")
+    conn = connect(tmp_path / "canon.db"); lid = seed_zplr(conn); s = Service(conn)
+    s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
+    city = s._club_by_name("Манчестер Сити"); real = s._club_by_name("Реал Мадрид")
+    city_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (city,))]
+    assert "Роуэн" in city_names and "Пирс" in city_names and "Ugly" in city_names
+    assert "Harper" not in city_names  # сид-игрок (Jack Harper) удалён
+    assert conn.execute("SELECT COUNT(*) n FROM players WHERE last_name='Ugly'").fetchone()["n"] == 1
+    assert conn.execute("SELECT club_id FROM players WHERE last_name='Ugly'").fetchone()[0] == city
+    real_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (real,))]
+    assert "Амато" in real_names and "Кокос" in real_names and "Ugly" not in real_names
+    # у каждого клуба ЗПЛР есть игроки (минимум 4 — у Лейпцига Ugly ушёл в «Сити»)
+    few = conn.execute("SELECT c.name, COUNT(p.id) n FROM clubs c LEFT JOIN players p ON p.club_id=c.id "
+                       "WHERE c.deleted_at IS NULL GROUP BY c.id HAVING n<4").fetchall()
+    assert few == []
+    # статистика сезона 12 офсетами: Ugly 48/106/13, Роуэн 46/49/14
+    s12 = [x for x in s.seasons(lid) if x["number"] == 12][0]["id"]
+    off = {r["last_name"]: dict(r) for r in conn.execute(
+        "SELECT p.last_name, o.matches, o.goals, o.assists FROM player_stat_offsets o JOIN players p ON p.id=o.player_id WHERE o.season_id=?", (s12,))}
+    assert (off["Ugly"]["matches"], off["Ugly"]["goals"], off["Ugly"]["assists"]) == (48, 106, 13)
+    assert (off["Роуэн"]["matches"], off["Роуэн"]["goals"]) == (46, 49)
+
+def test_season1_placeholder_removed_by_migration(tmp_path):
+    conn = connect(tmp_path / "s1.db"); lid = seed_zplr(conn); s = Service(conn)
+    sid1 = s.create_season(lid, 1, "Сезон 1")  # пустой автосозданный, без матчей
+    s.build_calendar(sid1, "conference")
+    s.ensure_bundled_history()
+    nums = [x["number"] for x in s.seasons(lid)]
+    assert 1 not in nums and 7 in nums and 13 in nums

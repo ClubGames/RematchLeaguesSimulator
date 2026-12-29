@@ -12,6 +12,8 @@ from .standings import compute_table, player_season_stats, club_records
 from . import playoffs as po
 from .db import check_integrity
 
+_OLD_SEED_STRUCTURE = [('Западная', 'A', 'Альбион', 'Англия', [('Манчестер Сити', '#6cabdd', 88, 'Англия'), ('Ливерпуль', '#c8102e', 87, 'Англия'), ('Арсенал', '#ef0107', 84, 'Англия'), ('Челси', '#034694', 82, 'Англия'), ('Манчестер Юнайтед', '#da291c', 80, 'Англия')]), ('Западная', 'B', 'Туманный берег', 'Англия', [('Тоттенхэм', '#132257', 79, 'Англия'), ('Ньюкасл', '#241f20', 81, 'Англия'), ('Астон Вилла', '#670e36', 78, 'Англия'), ('Брайтон', '#0057b8', 76, 'Англия'), ('Вест Хэм', '#7a263a', 74, 'Англия')]), ('Западная', 'C', 'Иберия', 'Испания', [('Реал Мадрид', '#febe10', 90, 'Испания'), ('Барселона', '#a50044', 89, 'Испания'), ('Атлетико Мадрид', '#cb3524', 85, 'Испания'), ('Севилья', '#f4332e', 77, 'Испания'), ('Реал Сосьедад', '#0067b1', 76, 'Испания')]), ('Западная', 'D', 'Средиземноморье', '', [('Вильярреал', '#ffe667', 77, 'Испания'), ('Бетис', '#00954c', 76, 'Испания'), ('Валенсия', '#f5a300', 75, 'Испания'), ('Наполи', '#12a0d7', 83, 'Италия'), ('Рома', '#8e1f2f', 80, 'Италия')]), ('Восточная', 'E', 'Рейн', 'Германия', [('Бавария', '#dc052d', 89, 'Германия'), ('Боруссия Дортмунд', '#fde100', 84, 'Германия'), ('РБ Лейпциг', '#dd0741', 83, 'Германия'), ('Байер Леверкузен', '#e32221', 82, 'Германия'), ('Айнтрахт Франкфурт', '#e1000f', 76, 'Германия')]), ('Восточная', 'F', 'Альпы', '', [('Штутгарт', '#e32219', 78, 'Германия'), ('Боруссия Мёнхенгладбах', '#000000', 73, 'Германия'), ('Интер', '#0068a8', 86, 'Италия'), ('Милан', '#fb090b', 83, 'Италия'), ('Ювентус', '#000000', 82, 'Италия')]), ('Восточная', 'G', 'Лазурный', '', [('Лацио', '#87d8f7', 79, 'Италия'), ('Аталанта', '#1e71b8', 81, 'Италия'), ('Фиорентина', '#582c83', 77, 'Италия'), ('ПСЖ', '#004170', 88, 'Франция'), ('Марсель', '#2faee0', 79, 'Франция')]), ('Восточная', 'H', 'Галлия', 'Франция', [('Монако', '#e63312', 78, 'Франция'), ('Лион', '#da0012', 76, 'Франция'), ('Лилль', '#e01e13', 74, 'Франция'), ('Ницца', '#000000', 73, 'Франция'), ('Ренн', '#e2001a', 72, 'Франция')])]
+
 class Service:
     def __init__(self, conn):
         self.c = conn
@@ -131,6 +133,12 @@ class Service:
         for f in fixtures:
             self.simulate_fixture(f["id"], seed=rng.randint(0, 2**31 - 1))
             self.c.commit(); done += 1
+        if done:
+            played_ids = [r[0] for r in self.c.execute(
+                "SELECT DISTINCT player_id FROM lineups WHERE match_id IN "
+                "(SELECT id FROM matches WHERE season_id=? AND round=?)", (season_id, round_no))]
+            self.apply_development(played_ids, rng)
+            self.ai_manager_tick(seed=rng.randint(0, 2**31 - 1))
         return done
 
     def simulate_season(self, season_id: int, seed: int | None = None, max_tours: int | None = None) -> int:
@@ -551,6 +559,622 @@ class Service:
             self.c.commit()
         return changed
 
+    # ---------- миграция v2: история начинается с сезона 7, канонические составы ----------
+    def _zplr_league(self):
+        return self.c.execute("SELECT * FROM leagues WHERE kind='zplr' ORDER BY id LIMIT 1").fetchone() \
+            or self.c.execute("SELECT * FROM leagues WHERE name LIKE '%ЗПЛР%' ORDER BY id LIMIT 1").fetchone()
+
+    def _migrate_v3_divisions(self):
+        """Каноническая группировка дивизионов/конференций из файлов пользователя (сезоны 12–13):
+        Запад = A(Англия) B(Англия) C(Франция) D(Пиренеи); Восток = E(Рейн) F(Иберия) G(Апеннины) H(Тиррены).
+        Базы, созданные старой группировкой по странам, переводятся автоматически; календарь сезона 13
+        перестраивается только если регулярка ещё не игралась (иначе — только предупреждение)."""
+        if self.c.execute("SELECT value FROM settings WHERE key='divisions_canon_v3'").fetchone():
+            return
+        league = self._zplr_league()
+        if league is None:
+            return
+        from .seed import STRUCTURE
+        lid = league["id"]
+        cmap = {}
+        for conf, letter, divname, _country, clubs in STRUCTURE:
+            for (cname, *_r) in clubs:
+                cmap[cname] = (conf, letter, divname)
+        conf_ids = {}
+        for conf, letter, divname, _c, _clubs in STRUCTURE:
+            if conf not in conf_ids:
+                row = self.c.execute("SELECT id FROM conferences WHERE league_id=? AND name=?", (lid, conf)).fetchone()
+                if not row:
+                    cur = self.c.execute("INSERT INTO conferences(league_id,name) VALUES(?,?)", (lid, conf))
+                    row = {"id": cur.lastrowid}
+                conf_ids[conf] = row["id"]
+        div_by_letter = {}
+        for conf, letter, divname, _c, _clubs in STRUCTURE:
+            canon_name = f"Дивизион {letter} — «{divname}»"
+            row = self.c.execute("SELECT * FROM divisions WHERE league_id=? AND letter=? ORDER BY id LIMIT 1", (lid, letter)).fetchone()
+            if not row:
+                cur = self.c.execute("INSERT INTO divisions(league_id,conference_id,name,letter) VALUES(?,?,?,?)",
+                                     (lid, conf_ids[conf], canon_name, letter))
+                div_by_letter[letter] = cur.lastrowid
+            else:
+                div_by_letter[letter] = row["id"]
+                if row["name"] != canon_name:
+                    self.c.execute("UPDATE divisions SET name=?, conference_id=? WHERE id=?", (canon_name, conf_ids[conf], row["id"]))
+        changed = False
+        for club in [dict(r) for r in self.c.execute("SELECT * FROM clubs WHERE deleted_at IS NULL")]:
+            target = cmap.get(club["name"])
+            if not target: continue
+            conf, letter, _dn = target
+            want_div, want_conf = div_by_letter[letter], conf_ids[conf]
+            if club["division_id"] != want_div or club["conference_id"] != want_conf:
+                self.c.execute("UPDATE clubs SET division_id=?, conference_id=? WHERE id=?", (want_div, want_conf, club["id"]))
+                changed = True
+            self.c.execute("UPDATE club_seasons SET division_id=?, conference_id=? WHERE club_id=?", (want_div, want_conf, club["id"]))
+        self.c.commit()
+        if changed:
+            self._warn("миграция истории v3", None, "Группировка клубов по дивизионам/конференциям приведена к файлам пользователя "
+                     "(ZPLR_S13_stats, сезон 13): Запад — A/B/C/D, Восток — E/F/G/H.")
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (lid,)).fetchone()
+        if s13 and changed:
+            sid = s13["id"]
+            regular = self.c.execute("SELECT COUNT(*) n FROM matches WHERE season_id=? AND stage='regular'", (sid,)).fetchone()["n"]
+            if regular == 0:
+                mids = [r["id"] for r in self.c.execute("SELECT id FROM matches WHERE season_id=? AND stage='historical'", (sid,))]
+                for mid in mids:
+                    for tbl in ("lineups", "player_match_stats", "match_events"):
+                        self.c.execute(f"DELETE FROM {tbl} WHERE match_id=?", (mid,))
+                    self.c.execute("DELETE FROM tie_matches WHERE match_id=?", (mid,))
+                    self.c.execute("DELETE FROM matches WHERE id=?", (mid,))
+                self.c.execute("DELETE FROM fixtures WHERE season_id=?", (sid,))
+                self.c.commit()
+                self.build_calendar(sid, "conference")
+                self.c.execute("DELETE FROM settings WHERE key IN ('s13_files_imported','s13_files_imported_v2')")
+                self.c.commit()
+                self._warn("миграция истории v3", None, "Календарь сезона 13 перестроен по каноническим конференциям; "
+                         "файлы ZPLR_S13/ZPLR_S13_stats будут внесены заново при следующем запуске импорта.")
+                self._apply_bundled_s13_files()
+            else:
+                self._warn("миграция истории v3", None, "В сезоне 13 уже сыграны матчи регулярки по старой группировке — "
+                         "календарь не перестраивался, чтобы не потерять результаты. Оставшиеся туры доиграются по старому календарю.")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('divisions_canon_v3','1')")
+        self.c.commit()
+
+    def _migrate_v2(self, text: str | None = None):
+        """Структура истории ЗПЛР: сезоны 7–11 (оболочки без выдуманных данных), 12 — полный импорт,
+        13 — текущий. Убирает пустой автосозданный «Сезон 1», заменяет сид-составы каноническими."""
+        try:
+            self._fix_season_numbers_12_13()
+        except Exception:
+            pass
+        league = self._zplr_league()
+        if league is None:
+            return
+        lid = league["id"]
+        # пустой автоматически созданный «Сезон 1» без сыгранных матчей — вон (история начинается с 7-го)
+        s1 = self.c.execute("SELECT * FROM seasons WHERE league_id=? AND number=1", (lid,)).fetchone()
+        if s1:
+            played = self.c.execute("SELECT COUNT(*) n FROM matches WHERE season_id=?", (s1["id"],)).fetchone()["n"]
+            hist = self.c.execute("SELECT COUNT(*) n FROM historical_tables WHERE season_id=?", (s1["id"],)).fetchone()["n"]
+            ties = self.c.execute("SELECT COUNT(*) n FROM playoff_ties WHERE season_id=?", (s1["id"],)).fetchone()["n"]
+            if not played and not hist and not ties:
+                self.c.execute("DELETE FROM fixtures WHERE season_id=?", (s1["id"],))
+                self.c.execute("DELETE FROM club_seasons WHERE season_id=?", (s1["id"],))
+                self.c.execute("DELETE FROM seasons WHERE id=?", (s1["id"],))
+                self._warn("миграция истории", None, "Удалён пустой автоматически созданный «Сезон 1»: история лиги начинается с сезона 7.")
+        # оболочки сезонов 7–11 (завершённые): в файле нет их таблиц/результатов — ничего не выдумываем
+        for n in (7, 8, 9, 10, 11):
+            if not self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (lid, n)).fetchone():
+                sid = self.create_season(lid, n, f"Сезон {n}")
+                self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (sid,))
+        if not self.c.execute("SELECT value FROM settings WHERE key='shell_seasons_noted'").fetchone():
+            self._warn("ЗПЛРвсяИстория.txt", 6825, "Сезоны 7–11: в предоставленном файле нет итоговых таблиц и результатов этих сезонов "
+                     "(есть только фрагменты, например: «Брайтон» — дивизион B, сезон 11, 4-е место, 27 очков). "
+                     "Сезоны 7–11 созданы как исторические оболочки без выдуманных данных. Полностью импортирован сезон 12, "
+                     "сезон 13 продолжается с 29-го тура. Если пришлёте таблицы/результаты сезонов 7–11 — внесём как есть.")
+            self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('shell_seasons_noted','1')")
+        self.c.commit()
+        try:
+            self._migrate_v3_divisions()
+        except Exception as e:
+            self._warn("миграция истории v3", None, f"Не удалось применить каноническую группировку дивизионов: {e}")
+            self.c.commit()
+        # канонические составы из файла пользователя вместо вымышленных сид-игроков
+        if text and not self.c.execute("SELECT value FROM settings WHERE key='canon_squads_v2'").fetchone():
+            self._apply_canon_squads(text)
+            self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('canon_squads_v2','1')")
+            self.c.commit()
+        # файлы ZPLR_S13 / ZPLR_S13_stats, если пользователь положил их в data/
+        try:
+            self._apply_bundled_s13_files()
+        except Exception as e:
+            self._warn("ZPLR_S13", None, f"Импорт файлов S13 не удался: {e}")
+            self.c.commit()
+
+
+    def _seed_fictional_keys(self):
+        """Точное множество (клуб, имя, фамилия) игроков, созданных сидом (логика seed_zplr):
+        объединение СТАРОЙ структуры (базы, созданные прежними версиями) и текущей."""
+        from .seed import STRUCTURE, NAMES
+        keys = set()
+        for structure in (_OLD_SEED_STRUCTURE, STRUCTURE):
+            for conf, letter, divname, country, clubs in structure:
+                for ci, (cname, _color, _strength, club_country) in enumerate(clubs):
+                    f2, l2 = NAMES.get(club_country or country, NAMES["Англия"])
+                    for pi in range(6):
+                        keys.add((cname, f2[(ci * 2 + pi) % len(f2)], l2[(ci * 3 + pi * 2) % len(l2)]))
+        return keys
+
+    def _remove_seed_fictional_players(self) -> int:
+        keys = self._seed_fictional_keys()
+        names = {r["id"]: r["name"] for r in self.c.execute("SELECT id,name FROM clubs")}
+        ids = [p["id"] for p in self.c.execute("SELECT id,first_name,last_name,club_id FROM players")
+               if (names.get(p["club_id"]), p["first_name"], p["last_name"]) in keys]
+        for pid in ids:
+            for tbl, col in (("player_match_stats", "player_id"), ("lineups", "player_id"),
+                             ("player_stat_offsets", "player_id"), ("transfers", "player_id")):
+                self.c.execute(f"DELETE FROM {tbl} WHERE {col}=?", (pid,))
+            self.c.execute("DELETE FROM match_events WHERE player_id=? OR player2_id=?", (pid, pid))
+            self.c.execute("DELETE FROM players WHERE id=?", (pid,))
+        self.c.commit()
+        return len(ids)
+
+    @staticmethod
+    def _split_full_name(full: str):
+        s = full.replace("№11", "").strip(" «»\"")
+        parts = s.split()
+        if not parts: return "", ""
+        if len(parts) == 1:
+            return ("Иван" if parts[0].lower() == "ugly" else ""), parts[0]
+        return " ".join(parts[:-1]), parts[-1]
+
+    def _find_player_at(self, club_id, full_name: str):
+        first, last = self._split_full_name(full_name)
+        if not last: return None
+        rows = self.c.execute("SELECT * FROM players WHERE club_id=? AND last_name=?", (club_id, last)).fetchall()
+        for r in rows:
+            if first and r["first_name"] and (r["first_name"].startswith(first[:3]) or first.startswith(r["first_name"][:3])):
+                return r
+        return rows[0] if (len(rows) == 1 and not first) else (rows[0] if rows and not first else None)
+
+    def _ensure_canon_player(self, club_id: int, full_name: str, position: str) -> int | None:
+        import zlib
+        first, last = self._split_full_name(full_name)
+        if not last or club_id is None: return None
+        ex = self._find_player_at(club_id, full_name)
+        if ex:
+            if position and ex["position"] != position:
+                self.c.execute("UPDATE players SET position=? WHERE id=?", (position, ex["id"]))
+            return ex["id"]
+        # игрок с такой фамилией у другого клуба (Ugly!) — не дублируем, решает вызывающий код
+        from .seed import _attrs
+        strength = self.club_strength(club_id)
+        rng = random.Random(zlib.crc32(f"{club_id}:{full_name}".encode("utf-8")))
+        pos = position or "Полузащитник"
+        attrs = _attrs(rng, pos, strength)
+        number = 11 if last.lower() == "ugly" else None
+        if number is None:
+            mx = self.c.execute("SELECT COALESCE(MAX(number),0) m FROM players WHERE club_id=?", (club_id,)).fetchone()["m"]
+            number = int(mx or 0) + 1
+        cur = self.c.execute(
+            "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
+            "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (first or "Игрок", last, number, pos, rng.randint(20, 30), club_id,
+             attrs["shooting"], attrs["accuracy"], attrs["passing"], attrs["dribbling"], attrs["speed"],
+             attrs["reaction"], attrs["defense"], attrs["goalkeeping"], attrs["stamina"]))
+        return cur.lastrowid
+
+    def _apply_canon_squads(self, text: str):
+        """Заменяет вымышленные сид-составы каноническими из файла пользователя:
+        базовые составы (40 клубов), состав «Реала» сезона 12, топ-игроки сезона 12, состав «Сити» сезона 13."""
+        from .history_import import (parse_canon_squads, parse_real_s12_stats, parse_s12_top_scorers,
+                                     parse_s12_top_gks, parse_city_stats_table, resolve_club_name)
+        lines = text.splitlines()
+        self._remove_seed_fictional_players()
+        city_id = self._club_by_name("Манчестер Сити")
+        # Ugly по файлу: РБ Лейпциг (ранние сезоны) -> Реал (сезон 12) -> Манчестер Сити (сезон 13).
+        # В актуальных составах он только в «Сити» — не плодим копии по трём клубам.
+        ugly_row = self.c.execute("SELECT id,club_id FROM players WHERE last_name='Ugly'").fetchone()
+        if ugly_row and city_id and ugly_row["club_id"] != city_id:
+            self.c.execute("UPDATE players SET club_id=? WHERE id=?", (city_id, ugly_row["id"]))
+        def put(club_name, full, pos):
+            cid = self._club_by_name(resolve_club_name(club_name))
+            if not cid: return
+            _f, last = self._split_full_name(full)
+            if last.lower() == "ugly" and cid != city_id: return
+            self._ensure_canon_player(cid, full, pos)
+        for club, plist in parse_canon_squads(lines).items():
+            for full, pos in plist:
+                put(club, full, pos)
+        real_pos = {"Амато": "Вратарь", "Кокос": "Вратарь", "Гривз": "Защитник",
+                    "Сорокин": "Полузащитник", "Молина": "Полузащитник", "Соколов": "Нападающий"}
+        for r in parse_real_s12_stats(lines):
+            _f, last = self._split_full_name(r["name"])
+            put("Реал Мадрид", r["name"], real_pos.get(last, "Полузащитник"))
+        for r in parse_s12_top_scorers(lines):
+            if r["name"].replace(" №11", "").strip().lower() != "ugly":
+                put(r["club"], r["name"], "Нападающий")
+        for r in parse_s12_top_gks(lines):
+            put(r["club"], r["name"], "Вратарь")
+        city_role = {"Элдон Пирс": ("Вратарь", 1), "Брам Холлис": ("Защитник", 7), "Иван Ugly": ("Нападающий", 11),
+                     "Марко Дзанетти": ("Полузащитник", 10), "Киллиан Ферран": ("Полузащитник", 8),
+                     "Корри Вейн": ("Защитник", 5), "Рафаэль Дорн": ("Нападающий", 9), "Ренато Вальдес": ("Полузащитник", 20)}
+        for st in parse_city_stats_table(lines):
+            pos, num = city_role.get(st["name"], ("Полузащитник", 10))
+            pid = self._ensure_canon_player(city_id, st["name"], pos)
+            if pid: self.c.execute("UPDATE players SET number=? WHERE id=?", (num, pid))
+        self.c.commit()
+
+    def _apply_s12_player_offsets(self, text: str):
+        """Офсеты статистики игроков сезона 12 из файла: «Реал» (полный состав) + топ-10 бомбардиров/вратарей."""
+        if self.c.execute("SELECT value FROM settings WHERE key='s12_player_offsets'").fetchone():
+            return
+        from .history_import import parse_real_s12_stats, parse_s12_top_scorers, parse_s12_top_gks
+        league = self._zplr_league()
+        if league is None: return
+        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=12", (league["id"],)).fetchone()
+        if s12 is None: return
+        lines = text.splitlines()
+        sid = s12["id"]
+        def set_off(full, club_name, matches, goals, assists, saves, conceded):
+            cid = self._club_by_name(club_name)
+            if not cid: return
+            _prow = self._find_player_at(cid, full)
+            pid = _prow["id"] if _prow else None
+            if pid is None and full.replace(" №11", "").strip().lower() == "ugly":
+                r = self.c.execute("SELECT id FROM players WHERE last_name='Ugly'").fetchone()
+                pid = r["id"] if r else None
+            if pid is None: return
+            self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots)"
+                           " VALUES(?,?,?,?,?,?,?,0)", (sid, pid, matches, goals, assists, saves, conceded))
+        for r in parse_real_s12_stats(lines):
+            set_off(r["name"], "Реал Мадрид", r["matches"], r["goals"], r["assists"], r["saves"], r["conceded"])
+        for r in parse_s12_top_scorers(lines):
+            set_off(r["name"], r["club"], r["matches"], r["goals"], r["assists"], 0, 0)
+        for r in parse_s12_top_gks(lines):
+            set_off(r["name"], r["club"], r["matches"], 0, 0, r["saves"], r["conceded"])
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s12_player_offsets','1')")
+        self.c.commit()
+
+    # ---------- файлы ZPLR_S13 (результаты всех матчей + статистика игроков/таблицы) ----------
+    def bundled_s13_texts(self):
+        import sys as _sys
+        from pathlib import Path as _P
+        bases = [_P(__file__).resolve().parent / "data", _P(__file__).resolve().parent.parent]
+        if getattr(_sys, "frozen", False):
+            bases.insert(0, _P(getattr(_sys, "_MEIPASS", ".")) / "rematch_manager" / "data")
+        def find(names):
+            for b in bases:
+                for n in names:
+                    p = b / n
+                    if p.exists(): return p.read_text(encoding="utf-8", errors="ignore")
+            return None
+        res = find(["zplr_s13_results.txt", "ZPLR_S13.txt", "ZPLR_S13_results.txt"])
+        stats = find(["zplr_s13_stats.txt", "ZPLR_S13_stats.txt"])
+        return res, stats
+
+    def _apply_bundled_s13_files(self):
+        res, stats = self.bundled_s13_texts()
+        if res is None and stats is None:
+            return {"already": False, "missing": True}
+        return self.import_s13_files(res, stats)
+
+    def import_s13_files(self, results_text: str | None = None, stats_text: str | None = None,
+                         source_name: str = "ZPLR_S13") -> dict:
+        """Вносит результаты всех матчей сезона 13 (ZPLR_S13) и статистику игроков + актуальную
+        таблицу (ZPLR_S13_stats). Идемпотентно (флаг s13_files_imported). Ничего не выдумывает:
+        матчи без авторов голов сохраняются с текущими составами и нулевой статистикой игроков,
+        статистика игроков и таблица берутся офсетами из файла статистики."""
+        if self.c.execute("SELECT value FROM settings WHERE key='s13_files_imported_v2'").fetchone():
+            return {"already": True}
+        league = self._zplr_league()
+        if league is None: raise ValueError("Лига ЗПЛР не найдена в базе")
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (league["id"],)).fetchone()
+        if s13 is None:
+            self._warn(source_name, None, "Сезон 13 не найден в базе — файлы S13 не применены.")
+            self.c.commit()
+            return {"missing_season": True}
+        sid = s13["id"]
+        summary = {"standings": 0, "players": 0, "matches": 0, "skipped": 0}
+        if results_text and stats_text:
+            from .history_import import parse_s13_stats as _pss
+            _st = {r["team"]: r for r in _pss(stats_text.splitlines())["standings"]}
+            _diff = 0
+            for _r in _pss(results_text.splitlines())["standings"]:
+                _o = _st.get(_r["team"])
+                if _o and (_o["gf"] != _r["gf"] or _o["ga"] != _r["ga"]) and _o["points"] == _r["points"]:
+                    _diff += 1
+            if _diff:
+                self._warn(source_name, None, f"Файлы S13 расходятся по забитым/пропущенным мячам у {_diff} клубов "
+                         "(очки и В/ВО/ПО/П совпадают). В программу внесена таблица из ZPLR_S13_stats как актуальная; "
+                         "таблица в ZPLR_S13.txt сохранена только в исходном файле.")
+        if stats_text:
+            from .history_import import parse_s13_stats
+            parsed = parse_s13_stats(stats_text.splitlines())
+            rows = parsed["standings"]
+            if rows:
+                _div_names = {r["letter"]: r["name"] for r in self.c.execute("SELECT letter,name FROM divisions WHERE league_id=?", (league["id"],))}
+                self.c.execute("DELETE FROM historical_tables WHERE season_id=?", (sid,))
+                self.c.execute("DELETE FROM season_offsets WHERE season_id=?", (sid,))
+                for r in rows:
+                    cid = self._club_by_name(r["team"])
+                    if not cid:
+                        self._warn(source_name, r["line"], f"S13 таблица: клуб не найден ({r['team']})"); continue
+                    self.c.execute("INSERT OR REPLACE INTO season_offsets(season_id,club_id,played,w,wo,po,l,gf,ga)"
+                                   " VALUES(?,?,?,?,?,?,?,?,?)",
+                                   (sid, cid, r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"]))
+                    _dn = r["div_name"] or _div_names.get(r["div_letter"], "")
+                    self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note)"
+                                   " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   (sid, r["div_letter"], _dn, cid, r["team"], r["played"], r["w"], r["wo"],
+                                    r["po"], r["l"], r["gf"], r["ga"], r["points"], f"Файл ZPLR_S13_stats, строка {r['line']}"))
+                    summary["standings"] += 1
+            for p in parsed["players"]:
+                cid = self._club_by_name(p["club"])
+                if not cid: continue
+                pid = self._ensure_canon_player(cid, p["name"], p["position"] or "Полузащитник")
+                if not pid: continue
+                if p.get("rating"):
+                    import zlib as _zl
+                    from .seed import _attrs as _seed_attrs
+                    _pr = self.c.execute("SELECT position FROM players WHERE id=?", (pid,)).fetchone()
+                    _at = _seed_attrs(random.Random(_zl.crc32(f"rating:{pid}".encode("utf-8"))), _pr["position"], int(p["rating"]))
+                    self.c.execute("UPDATE players SET " + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                                   [_at[a] for a in ATTRS] + [pid])
+                self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots)"
+                               " VALUES(?,?,?,?,?,?,?,0)",
+                               (sid, pid, p["matches"], p["goals"], p["assists"], p["saves"], p["conceded"]))
+                summary["players"] += 1
+            if not rows and not parsed["players"]:
+                self._warn(source_name, None, "В файле статистики S13 не распознано ни таблиц, ни статистики игроков — проверьте формат файла.")
+            self._warn(source_name, None, f"Файлы S13 (статистика): таблиц внесено {summary['standings']}, игроков {summary['players']}. "
+                                            "Составы в исторических матчах — текущие; статистика игроков — офсеты из файла (без дублей).")
+        if results_text:
+            from .history_import import parse_s13_results
+            _parsed = parse_s13_results(results_text.splitlines())
+            _rounds = sorted({m["round"] for m in _parsed if m.get("round")})
+            _regular_played = self.c.execute("SELECT COUNT(*) n FROM matches WHERE season_id=? AND stage='regular'", (sid,)).fetchone()["n"]
+            if _rounds and not _regular_played:
+                # календарь этих туров — по файлу результатов (пары и хозяева как в источнике),
+                # иначе программа расставляет пары по своему кругу и матчи цепляются не к своим турам
+                _mids = [r["id"] for r in self.c.execute("SELECT id FROM matches WHERE season_id=? AND stage='historical'", (sid,))]
+                for _mid in _mids:
+                    for _tbl in ("lineups", "player_match_stats", "match_events"):
+                        self.c.execute(f"DELETE FROM {_tbl} WHERE match_id=?", (_mid,))
+                    self.c.execute("DELETE FROM tie_matches WHERE match_id=?", (_mid,))
+                    self.c.execute("DELETE FROM matches WHERE id=?", (_mid,))
+                self.c.execute("DELETE FROM fixtures WHERE season_id=? AND round IN (%s)" % ",".join("?" * len(_rounds)), (sid, *_rounds))
+                _seen_pairs = set()
+                for _m in _parsed:
+                    if not _m.get("round"): continue
+                    _h, _a = self._club_by_name(_m["home"]), self._club_by_name(_m["away"])
+                    _key = (_m["round"], _h, _a)
+                    if not _h or not _a or _key in _seen_pairs: continue
+                    _seen_pairs.add(_key)
+                    self.c.execute("INSERT OR IGNORE INTO fixtures(season_id,round,home_id,away_id,stage) VALUES(?,?,?,?, 'regular')",
+                                   (sid, _m["round"], _h, _a))
+                self.c.commit()
+            for m in _parsed:
+                hid, aid = self._club_by_name(m["home"]), self._club_by_name(m["away"])
+                if not hid or not aid:
+                    self._warn(source_name, m["line"], f"S13 результат: клуб не найден ({m['home']} / {m['away']})")
+                    summary["skipped"] += 1; continue
+                fx = None
+                if m.get("round"):
+                    fx = self.c.execute("SELECT * FROM fixtures WHERE season_id=? AND round=? AND ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?))",
+                                        (sid, m["round"], hid, aid, aid, hid)).fetchone()
+                if fx is None:
+                    fx = self.c.execute("SELECT * FROM fixtures WHERE season_id=? AND match_id IS NULL AND ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?)) ORDER BY round LIMIT 1",
+                                        (sid, hid, aid, aid, hid)).fetchone()
+                if fx is not None and fx["match_id"] is not None:
+                    summary["skipped"] += 1; continue
+                lh, la = self.auto_lineup(hid), self.auto_lineup(aid)
+                if len(lh) < 3 or len(la) < 3:
+                    self._warn(source_name, m["line"], f"S13 результат: в составе клуба меньше 3 игроков ({m['home']} / {m['away']}) — матч пропущен.")
+                    summary["skipped"] += 1; continue
+                hg, ag = m["home_goals"], m["away_goals"]
+                if fx is not None and fx["home_id"] != hid:
+                    hg, ag = ag, hg
+                stats0 = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh + la}
+                mid = self._external_match(sid, hid, aid, hg, ag, bool(m["overtime"]), "historical",
+                                           fx["round"] if fx else m.get("round"), lh, la, stats0)
+                if fx is not None:
+                    self.c.execute("UPDATE fixtures SET match_id=? WHERE id=?", (mid, fx["id"]))
+                summary["matches"] += 1
+            self._warn(source_name, None, f"Файлы S13 (результаты): матчей внесено {summary['matches']}, пропущено {summary['skipped']}.")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s13_files_imported','1')")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s13_files_imported_v2','1')")
+        self.c.commit()
+        return summary
+
+    # ---------- развитие игроков, ИИ-клубы, новые игроки, межсезонье ----------
+    def apply_development(self, player_ids, rng: random.Random | None = None):
+        """Рост/деградация от игровой практики: молодые растут, ветераны слегка теряют форму."""
+        from .ratings import develop
+        rng = rng or random.Random()
+        seen = set()
+        for pid in player_ids:
+            if pid in seen: continue
+            seen.add(pid)
+            p = self.c.execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
+            if p is None: continue
+            age = p["age"] or 24
+            growth = 0.35 if age <= 23 else 0.18 if age <= 27 else 0.05 if age <= 31 else -0.12 if age <= 34 else -0.3
+            if rng.random() > 0.75: continue
+            new = develop({a: p[a] for a in ATTRS}, growth)
+            self.c.execute("UPDATE players SET " + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                           [int(round(new[a])) for a in ATTRS] + [pid])
+        self.c.commit()
+
+    def generate_prospect(self, rng: random.Random, nationality: str | None = None) -> dict:
+        """Новый игрок на рынок: национальность и позиция случайны, высокий рейтинг — очень редко."""
+        from .seed import NAMES, EXTRA_NAMES, _attrs
+        pools = {k: v for k, v in {**NAMES, **EXTRA_NAMES}.items() if "/" not in k}
+        nat = nationality if nationality in pools else rng.choice(sorted(pools))
+        firsts, lasts = pools[nat]
+        pos = rng.choices(["Вратарь", "Защитник", "Полузащитник", "Нападающий"], weights=[12, 30, 33, 25])[0]
+        roll = rng.random()
+        target = rng.randint(55, 74) if roll < 0.72 else rng.randint(75, 84) if roll < 0.97 else rng.randint(85, 92)
+        return {"first_name": rng.choice(firsts), "last_name": rng.choice(lasts), "position": pos,
+                "age": rng.randint(16, 23) if roll >= 0.97 else rng.randint(17, 26),
+                "number": rng.randint(1, 30), "nationality": nat, "target": target,
+                "attrs": _attrs(rng, pos, target)}
+
+    def _insert_prospect(self, data: dict, club_id) -> int:
+        a = data["attrs"]
+        cur = self.c.execute(
+            "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
+            "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (data["first_name"], data["last_name"], data.get("number"), data["position"], data["age"], club_id,
+             a["shooting"], a["accuracy"], a["passing"], a["dribbling"], a["speed"], a["reaction"],
+             a["defense"], a["goalkeeping"], a["stamina"]))
+        return cur.lastrowid
+
+    def _overall_of(self, p: dict) -> int:
+        return overall(p["position"], {a: p[a] for a in ATTRS})
+
+    def ai_enabled(self) -> bool:
+        r = self.c.execute("SELECT value FROM settings WHERE key='ai_enabled'").fetchone()
+        return not (r and r["value"] == "0")
+
+    def set_ai_enabled(self, on: bool):
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai_enabled',?)", ("1" if on else "0",))
+        self.c.commit()
+
+    def ai_manager_tick(self, seed: int | None = None) -> list[str]:
+        """ИИ-клубы сами руководят собой: добор вратаря/малых составов свободными агентами и новичками,
+        продажа лишних ветеранов, трансферы между ИИ-клубами, выход новых игроков на рынок.
+        Управляемый пользователем клуб ИИ не трогает никогда."""
+        import json as _json
+        if not self.ai_enabled():
+            return []
+        rng = random.Random(seed) if seed is not None else random.Random()
+        ctrl = self.controlled_club_id()
+        clubs = [dict(r) for r in self.c.execute("SELECT * FROM clubs WHERE deleted_at IS NULL ORDER BY id")]
+        names = {c["id"]: c["name"] for c in clubs}
+        log: list[str] = []
+        def squad(cid):
+            return [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=? ORDER BY id", (cid,))]
+        def try_sign(cid, want_pos=None):
+            agents = [dict(r) for r in self.c.execute(
+                "SELECT * FROM players WHERE club_id IS NULL AND available=1 ORDER BY id")]
+            agents.sort(key=lambda p: (0 if want_pos and p["position"] == want_pos else 1, -self._overall_of(p)))
+            for cand in agents[:5]:
+                if want_pos and cand["position"] != want_pos and agents and agents[0]["position"] == want_pos:
+                    continue
+                price = self.player_price(cand["id"])
+                if self.club_budget(cid) < price: continue
+                try:
+                    self.buy_player(cid, cand["id"], price=price, note="ИИ: подписание свободного агента")
+                except ValueError:
+                    continue
+                log.append(f"{names[cid]} подписал свободного агента {cand['first_name']} {cand['last_name']} "
+                           f"({cand['position']}, рейтинг {self._overall_of(cand)}) за ${price:,}.")
+                return True
+            return False
+        for club in clubs:
+            cid = club["id"]
+            if cid == ctrl: continue
+            sq = squad(cid)
+            # вратарь и минимальный состав
+            guard = 0
+            while (not any(p["position"] == "Вратарь" for p in sq) or len(sq) < 5) and guard < 3:
+                guard += 1
+                want = "Вратарь" if not any(p["position"] == "Вратарь" for p in sq) else None
+                if try_sign(cid, want):
+                    sq = squad(cid); continue
+                data = self.generate_prospect(rng, nationality=club.get("country") or None)
+                pid = self._insert_prospect(data, cid)
+                self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,note,created_at) VALUES(?,?,?,?,datetime('now'))",
+                               (pid, None, cid, "ИИ: подписал новичка с рынка",))
+                self.c.commit()
+                log.append(f"{names[cid]} подписал новичка {data['first_name']} {data['last_name']} "
+                           f"({data['nationality']}, {data['position']}, рейтинг {overall(data['position'], data['attrs'])}).")
+                sq = squad(cid)
+            # перебор состава: отпустить слабейшего
+            while len(sq) > 8:
+                cand = sorted(sq, key=lambda p: (0 if (p["age"] or 24) >= 30 else 1, self._overall_of(p)))[0]
+                self.release_player(cand["id"], note="ИИ: расторжение контракта (лишний игрок)")
+                log.append(f"{names[cid]} расторг контракт с {cand['first_name']} {cand['last_name']} — игрок вышел на рынок.")
+                sq = squad(cid)
+            # ветеран с падающим рейтингом уходит сам
+            for p in list(sq):
+                if (p["age"] or 24) >= 35 and self._overall_of(p) < 62 and rng.random() < 0.5:
+                    self.release_player(p["id"], note="ИИ: ветеран завершил карьеру в клубе")
+                    log.append(f"{names[cid]}: {p['first_name']} {p['last_name']} ({p['age']} лет) покинул клуб.")
+                    sq = squad(cid)
+            # трансфер из другого ИИ-клуба
+            if sq and rng.random() < 0.22:
+                others = [c for c in clubs if c["id"] not in (cid, ctrl)]
+                if others:
+                    seller = rng.choice(others)
+                    ssq = squad(seller["id"])
+                    if len(ssq) >= 6:
+                        weak_ov = min(self._overall_of(p) for p in sq)
+                        cands = sorted(ssq, key=lambda p: -self._overall_of(p))
+                        for cand in cands[:3]:
+                            price = self.player_price(cand["id"])
+                            if self._overall_of(cand) >= weak_ov + 5 and self.club_budget(cid) >= price:
+                                try:
+                                    self.buy_player(cid, cand["id"], price=price,
+                                                    note=f"ИИ-трансфер: {names[seller['id']]} -> {names[cid]}")
+                                    log.append(f"Трансфер: {cand['first_name']} {cand['last_name']} перешёл из "
+                                               f"«{names[seller['id']]}» в «{names[cid]}» за ${price:,}.")
+                                except ValueError:
+                                    pass
+                                break
+            # новый игрок на рынке
+            if rng.random() < 0.18:
+                data = self.generate_prospect(rng)
+                self._insert_prospect(data, None)
+                self.c.commit()
+                log.append(f"На трансферном рынке появился свободный агент: {data['first_name']} {data['last_name']} "
+                           f"({data['nationality']}, {data['position']}, рейтинг {overall(data['position'], data['attrs'])}).")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('ai_last_log',?)",
+                       (_json.dumps(log[-30:], ensure_ascii=False),))
+        self.c.commit()
+        return log
+
+    def offseason(self, seed: int | None = None) -> dict:
+        """Межсезонье: все игроки стареют на год, молодые растут, ветераны деградируют,
+        часть возрастных завершает карьеру, на рынке появляются новички, сила клубов слегка
+        выравнивается по средней силе состава."""
+        rng = random.Random(seed) if seed is not None else random.Random()
+        stats = {"aged": 0, "grown": 0, "declined": 0, "retired": 0, "new_agents": 0}
+        for p in [dict(r) for r in self.c.execute("SELECT * FROM players")]:
+            age = (p["age"] or 24) + 1
+            if age <= 23:
+                deltas = {a: rng.randint(0, 2) for a in ATTRS}
+            elif age <= 29:
+                deltas = {a: rng.choice([-1, 0, 0, 1, 1]) for a in ATTRS}
+            elif age <= 33:
+                deltas = {a: rng.choice([-2, -1, 0, 0]) for a in ATTRS}
+            else:
+                deltas = {a: rng.choice([-3, -2, -1, -1, 0]) for a in ATTRS}
+            total = sum(deltas.values())
+            if total > 0: stats["grown"] += 1
+            elif total < 0: stats["declined"] += 1
+            retired = age >= 38 and rng.random() < 0.45
+            club_id = None if retired else p["club_id"]
+            avail = 0 if retired else p["available"]
+            if retired: stats["retired"] += 1
+            self.c.execute("UPDATE players SET age=?, club_id=?, available=?, " +
+                           ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                           [age, club_id, avail] + [max(1, min(99, p[a] + deltas[a])) for a in ATTRS] + [p["id"]])
+            stats["aged"] += 1
+        for _ in range(rng.randint(3, 7)):
+            self._insert_prospect(self.generate_prospect(rng), None)
+            stats["new_agents"] += 1
+        for c in [dict(r) for r in self.c.execute("SELECT * FROM clubs WHERE deleted_at IS NULL")]:
+            ovs = sorted((self._overall_of(dict(r)) for r in
+                          self.c.execute("SELECT * FROM players WHERE club_id=?", (c["id"],))), reverse=True)[:5]
+            if ovs:
+                new_strength = int(round(0.7 * c["strength"] + 0.3 * (sum(ovs) / len(ovs))))
+                self.c.execute("UPDATE clubs SET strength=? WHERE id=?", (max(50, min(99, new_strength)), c["id"]))
+        self.c.commit()
+        return stats
+
     def import_history_12_13(self, text: str, source_name: str = "ЗПЛРвсяИстория.txt") -> dict:
         """Импорт сезонов 12–13 из исторического файла. Идемпотентно (флаг в settings).
         Ничего не выдумывает: отсутствующие в файле данные помечаются предупреждениями."""
@@ -642,8 +1266,8 @@ class Service:
         summary["season13_divA_offsets"] = len(divA)
         if not divA:
             warn(None, "Сезон 13: таблица дивизиона A после 28 туров в файле не найдена")
-        warn(7851, "Сезон 13: в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
-        warn(None, "Сезоны 2–11: в предоставленном файле нет явных границ сезонов (есть старт сезона 1 и подробные туры без номеров сезонов, затем сразу сезон 12). Границы и итоги сезонов 7–11 из этого файла восстановить невозможно — ничего не выдумано. Если есть отдельные файлы таблиц по сезонам (в тексте упоминаются ZPLR_season12_tables_*.txt и т.п.), положите их в репозиторий — импортируем.")
+        warn(7851, "Сезон 13: в файле истории есть таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Полные результаты всех матчей и статистика игроков сезона 13 вносятся из файлов ZPLR_S13/ZPLR_S13_stats, если они приложены к программе; без них дивизионы B–H продолжат сезон 13 с 29-го тура с нуля по играм программы.")
+        warn(None, "Сезоны 7–11: история лиги начинается с сезона 7. В предоставленном файле нет итоговых таблиц и результатов сезонов 7–11 (только фрагменты, например «Брайтон» в сезоне 11: дивизион B, 4-е место, 27 очков) — сезоны 7–11 созданы оболочками без выдуманных данных. Сезон 12 импортирован полностью, сезон 13 — с текущего момента после 28-го тура.")
         # игроки «Сити» в сезоне 13 (состав из файла, incl. Ivan Ugly)
         city_id = self._club_by_name("Манчестер Сити")
         city_stats = parse_city_stats_table(lines)
@@ -737,6 +1361,8 @@ class Service:
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('history_12_13_imported','1')")
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_season_id',?)", (str(s13_id),))
         self.c.commit()
+        self._migrate_v2(text)
+        self._apply_s12_player_offsets(text)
         return summary
 
 
@@ -854,13 +1480,13 @@ class Service:
     def ensure_bundled_history(self) -> bool:
         """Автозагрузка истории при первом запуске: сезоны 12–13 уже «вшиты» в программу,
         пользователю ничего импортировать не нужно. Идемпотентно."""
+        text = self.bundled_history_text()
         try:
-            self._fix_season_numbers_12_13()
+            self._migrate_v2(text)
         except Exception:
             pass
         if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
             return False
-        text = self.bundled_history_text()
         if not text:
             return False
         try:

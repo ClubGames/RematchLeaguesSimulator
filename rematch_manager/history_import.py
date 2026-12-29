@@ -176,3 +176,211 @@ def parse_named_counts(text_line):
         name = m.group(1).strip(" «»,.")
         out[name] = int(m.group(2))
     return out
+
+# ---------- канонические составы и статистика из файла истории пользователя ----------
+POS_MAP = {"ВР": "Вратарь", "ЗАЩ": "Защитник", "ПЗ": "Полузащитник", "НАП": "Нападающий", "ВИН": "Полузащитник",
+           "Вратарь": "Вратарь", "Защитник": "Защитник", "Полузащитник": "Полузащитник", "Нападающий": "Нападающий"}
+
+CLUB_HEADS = {
+    "МАНЧЕСТЕР СИТИ": "Манчестер Сити", "ЛИВЕРПУЛЬ": "Ливерпуль", "АРСЕНАЛ": "Арсенал", "ЧЕЛСИ": "Челси",
+    "МАНЧЕСТЕР ЮНАЙТЕД": "Манчестер Юнайтед", "НЬЮКАСЛ": "Ньюкасл", "ТОТТЕНХЭМ": "Тоттенхэм",
+    "БРАЙТОН": "Брайтон", "АСТОН ВИЛЛА": "Астон Вилла", "ВЕСТ ХЭМ": "Вест Хэм",
+    "РЕАЛ МАДРИД": "Реал Мадрид", "БАРСЕЛОНА": "Барселона", "АТЛЕТИКО МАДРИД": "Атлетико Мадрид",
+    "СЕВИЛЬЯ": "Севилья", "РЕАЛ СОСЬЕДАД": "Реал Сосьедад", "НАПОЛИ": "Наполи", "РОМА": "Рома",
+    "ВИЛЬЯРРЕАЛ": "Вильярреал", "БЕТИС": "Бетис", "ВАЛЕНСИЯ": "Валенсия", "БАВАРИЯ": "Бавария",
+    "БАЙЕР ЛЕВЕРкуЗЕН": "Байер Леверкузен", "БАЙЕР ЛЕВЕРКУЗЕН": "Байер Леверкузен",
+    "БОРУССИЯ ДОРТМУНД": "Боруссия Дортмунд", "РБ ЛЕЙПЦИГ": "РБ Лейпциг", "RB LEIPZIG": "РБ Лейпциг",
+    "АЙНТРАХТ ФРАНКФУРТ": "Айнтрахт Франкфурт", "ИНТЕР": "Интер", "ЮВЕНТУС": "Ювентус", "МИЛАН": "Милан",
+    "ШТУТГАРТ": "Штутгарт", "БОРУССИЯ МЁНХЕНГЛАДБАХ": "Боруссия Мёнхенгладбах",
+    "ПСЖ": "ПСЖ", "АТАЛАНТА": "Аталанта", "ЛАЦИО": "Лацио", "ФИОРЕНТИНА": "Фиорентина",
+    "МАРСЕЛЬ": "Марсель", "МОНАКО": "Монако", "ЛИЛЛЬ": "Лилль", "ЛИОН": "Лион", "НИЦЦА": "Ницца", "РЕНН": "Ренн",
+}
+
+def club_from_header(s: str):
+    key = s.strip().upper().strip("«»\" ")
+    if key in CLUB_HEADS: return CLUB_HEADS[key]
+    key = key.replace("Ё", "Е")
+    for k, v in CLUB_HEADS.items():
+        if k.replace("Ё", "Е") == key: return v
+    return None
+
+def parse_canon_squads(lines):
+    """Составы из блока «Файл: ZPLR_squads_fictional.txt» в истории пользователя:
+    заголовок клуба капсом + строки «- Имя Фамилия (ПОЗ)». Возвращает {клуб: [(имя, позиция)]}."""
+    start = _find(lines, "ZPLR_squads_fictional")
+    if start < 0: return {}
+    out, cur = {}, None
+    for i in range(start + 1, min(start + 500, len(lines))):
+        s = lines[i].strip()
+        m = re.match(r"- (.+?) \((ВР|ЗАЩ|ПЗ|НАП)\)\s*$", s)
+        if m and cur:
+            out.setdefault(cur, []).append((m.group(1).strip(), POS_MAP[m.group(2)]))
+            continue
+        c = club_from_header(s) if s and len(s) < 45 else None
+        if c: cur = c
+    return out
+
+def parse_real_s12_stats(lines):
+    """Итоговая TSV-статистика «Реала» сезона 12: игрок, И, голы, ассисты, Г+А, сейвы, пропущенные."""
+    idx = _find(lines, "Итоговая статистика «Реала» (сезон 12")
+    if idx < 0: return []
+    rows = []
+    for i in range(idx, min(idx + 14, len(lines))):
+        parts = [p.strip() for p in lines[i].strip().split("\t")]
+        if len(parts) >= 7 and parts[1].isdigit():
+            rows.append({"name": parts[0].replace(" №11", "").strip(), "matches": int(parts[1]),
+                         "goals": int(parts[2]), "assists": int(parts[3]),
+                         "saves": int(parts[5]), "conceded": int(parts[6]), "line": i + 1})
+    return rows
+
+def parse_s12_top_scorers(lines):
+    """Топ-10 бомбардиров ЗПЛР сезона 12 (TSV: #, игрок, клуб, И, голы, ассисты, Г+А)."""
+    idx = max((i for i, l in enumerate(lines) if "Топ-10 бомбардиров" in l and l.strip().startswith("ЗПЛР")), default=-1)
+    if idx < 0: idx = _find(lines, "Топ-10 бомбардиров (с учётом квалификации и плей-офф)")
+    if idx < 0: return []
+    rows = []
+    for i in range(idx, min(idx + 16, len(lines))):
+        parts = [p.strip() for p in lines[i].strip().split("\t")]
+        if len(parts) >= 7 and parts[0].isdigit() and parts[4].isdigit():
+            rows.append({"name": parts[1], "club": parts[2], "matches": int(parts[3]),
+                         "goals": int(parts[4]), "assists": int(parts[5]), "line": i + 1})
+    return rows
+
+def parse_s12_top_gks(lines):
+    """Топ-10 вратарей ЗПЛР сезона 12 (TSV: #, вратарь, клуб, И, сейвы, пропущено, сухие)."""
+    idx = max((i for i, l in enumerate(lines) if "Топ-10 вратарей ЗПЛР по сейвам (сезон 12)" in l and l.strip().startswith("Топ-10")), default=-1)
+    if idx < 0: return []
+    rows = []
+    for i in range(idx, min(idx + 16, len(lines))):
+        parts = [p.strip() for p in lines[i].strip().split("\t")]
+        if len(parts) >= 7 and parts[0].isdigit() and parts[4].isdigit():
+            rows.append({"name": parts[1], "club": parts[2], "matches": int(parts[3]),
+                         "saves": int(parts[4]), "conceded": int(parts[5]), "line": i + 1})
+    return rows
+
+ROUND_HEAD_RE = re.compile(r"(?:ТУР|тур|Тур)\s*(\d{1,2})\b")
+RESULT_SCORE_FIRST_RE = re.compile(
+    r"^\s*(?:«|\"|')?([А-ЯA-Z][А-Яа-яA-Z\- ]{1,38}?)(?:»|\"|')?\s+(\d+)\s*(?:-|:)\s*(\d+)\s*(?:«|\"|')?([А-ЯA-Z][А-Яа-яA-Z\- ]{1,38}?)(?:»|\"|')?\s*(?:\((?:ОТ|V|OT)\)|ОТ)?\s*$")
+
+def parse_s13_results(lines):
+    """Результаты матчей из файла ZPLR_S13: заголовки «ТУР N», далее строки конференций
+    «ЗАПАД: Дом hg:ag (ОТ) Гость; ...» / «ВОСТОК: ...» (матчи через точку с запятой),
+    а также одиночные строки «Дом — Гость: 2:1» и «Дом 2:1 Гость»."""
+    seg_re = re.compile(r"^(.+?)\s+(\d+)\s*(?:-|:)\s*(\d+)\s*(?:\(ОТ\)|ОТ)?\s*(.+?)\s*$")
+    out, rnd = [], None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s: continue
+        hm = ROUND_HEAD_RE.search(s)
+        if hm and len(s) < 40 and re.search(r"ТУР\s+\d", s):
+            try: rnd = int(hm.group(1))
+            except ValueError: pass
+            continue
+        body = re.sub(r"^(ЗАПАД|ВОСТОК)\s*:\s*", "", s)
+        if ";" in body:
+            for seg in body.split(";"):
+                seg = seg.strip()
+                m = seg_re.match(seg)
+                if m and _looks_like_club_pair(m.group(1), m.group(4)):
+                    home, hg, ag, away = m.groups()
+                    out.append({"line": i + 1, "round": rnd, "home": home.strip(" «\""), "away": away.strip(" «\""),
+                                "home_goals": int(hg), "away_goals": int(ag), "overtime": "(ОТ)" in seg or bool(re.search(r"\sОТ\s", seg))})
+            continue
+        m = ENTRY_RE.match(s)
+        if m:
+            a, b, scores, _w = m.groups()
+            sc = [tuple(int(x) for x in p.split(":")) for p in scores.split(",")]
+            if sc:
+                out.append({"line": i + 1, "round": rnd, "home": a.strip(), "away": b.strip(),
+                            "home_goals": sc[0][0], "away_goals": sc[0][1], "overtime": "(ОТ)" in s})
+            continue
+        m = seg_re.match(body)
+        if m and _looks_like_club_pair(m.group(1), m.group(4)):
+            home, hg, ag, away = m.groups()
+            out.append({"line": i + 1, "round": rnd, "home": home.strip(" «\""), "away": away.strip(" «\""),
+                        "home_goals": int(hg), "away_goals": int(ag), "overtime": "(ОТ)" in body})
+            continue
+        rm = RESULT_RE.search(s)
+        if rm and re.search(r"\d+\s*[-:]\s*\d+", s) and len(s) < 120:
+            home, hg, ag, ot, away = rm.groups()
+            home, away = home.strip(" «\"ФК "), away.strip(" «\"ФК ")
+            if home and away and ":" not in home and "—" not in home:
+                out.append({"line": i + 1, "round": rnd, "home": home, "away": away,
+                            "home_goals": int(hg), "away_goals": int(ag), "overtime": bool(ot)})
+    return out
+
+_PLAYER_NUMS_RE = re.compile(r"\(?(ВР|ЗАЩ|ПЗ|НАП)\)?\s*(?:[И|]\s*)?(\d+)\D+?(\d+)\D+?(\d+)\D+?(\d+)")
+_PLAYER_TS_RE = re.compile(r"^(.{2,40}?)\s*(?:\|\s*(ВР|ЗАЩ|ПЗ|НАП)\s*\|\s*)?(\d+)\s*[|\t]\s*(\d+)\s*[|\t]\s*(\d+)(?:\s*[|\t]\s*(\d+))?")
+
+def parse_s13_stats(lines):
+    """Файл ZPLR_S13_stats: актуальные таблицы дивизионов + статистика игроков по клубам.
+    Возвращает {'standings': [...], 'players': [...]}. Форматы строк игроков:
+    «Имя (ПОЗ) И.. Г.. А.. С..», «Имя | ПОЗ | И | Г | А | С», TSV «Имя И Г А С»."""
+    standings, players = [], []
+    div_letter, div_name = "", ""
+    cur_club = None
+    div_re = re.compile(r"ДИВИЗИОН\s+([A-H])\b(?:\s+«([^»]+)»)?|Дивизион\s+([A-H])\b(?:\s*[«\"]([^»\"]+)[»\"])?")
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s: continue
+        dm = div_re.search(s)
+        if dm:
+            div_letter = dm.group(1) or dm.group(3) or ""
+            div_name = dm.group(2) or dm.group(4) or ""
+            continue
+        tm = TABLE_ROW_RE.match(s.replace("\t", " "))
+        if tm and "Команда" not in s:
+            c = tm.groups()
+            standings.append({"line": i + 1, "div_letter": div_letter, "div_name": div_name,
+                              "team": c[0].strip(), "played": int(c[1]), "w": int(c[2]), "wo": int(c[3]),
+                              "po": int(c[4]), "l": int(c[5]), "gf": int(c[6]), "ga": int(c[7]),
+                              "points": int(c[9])})
+            cur_club = c[0].strip()
+            continue
+        club = club_from_header(s.rstrip(":"))
+        if club:
+            cur_club = club
+            continue
+        pm_new = re.match(r"(.+?)\s*\((ВР|ЗАЩ|ПЗ|НАП|ВИН)(?:,\s*(\d+))?\)\s*[—-]\s*(\d+)/(\d+)/(\d+)/(\d+)/(\d+)", s)
+        if cur_club and pm_new:
+            players.append({"line": i + 1, "club": cur_club, "name": pm_new.group(1).strip(),
+                            "position": POS_MAP.get(pm_new.group(2), ""), "rating": int(pm_new.group(3)) if pm_new.group(3) else 0,
+                            "matches": int(pm_new.group(4)), "goals": int(pm_new.group(5)), "assists": int(pm_new.group(6)),
+                            "saves": int(pm_new.group(7)), "conceded": int(pm_new.group(8))})
+            continue
+        if cur_club and s.startswith("-"):
+            body = s[1:].strip()
+            pm = re.match(r"(.+?) \((ВР|ЗАЩ|ПЗ|НАП)\)\s*(.*)$", body)
+            pos = ""
+            rest = body
+            if pm:
+                _nm, pos, rest = pm.group(1).strip(), POS_MAP[pm.group(2)], pm.group(3)
+            nums = [int(x) for x in re.findall(r"\d+", rest)]
+            if len(nums) >= 3 and _looks_like_stat_line(body, nums):
+                players.append({"line": i + 1, "club": cur_club, "name": (pm.group(1).strip() if pm else body.split("(")[0].strip()),
+                                "position": pos, "matches": nums[0], "goals": nums[1], "assists": nums[2],
+                                "saves": nums[3] if len(nums) > 3 else 0,
+                                "conceded": nums[4] if len(nums) > 4 else 0})
+                continue
+        if cur_club:
+            tm2 = _PLAYER_TS_RE.match(s.replace("|", "\t"))
+            if tm2 and re.search(r"\t", s + "|"):
+                nm = tm2.group(1).strip(" -")
+                if nm and not re.match(r"^(Игрок|№|Команда|Дивизион)", nm):
+                    players.append({"line": i + 1, "club": cur_club, "name": nm,
+                                    "position": POS_MAP.get(tm2.group(2) or "", ""),
+                                    "matches": int(tm2.group(3)), "goals": int(tm2.group(4)),
+                                    "assists": int(tm2.group(5)), "saves": int(tm2.group(6) or 0), "conceded": 0})
+    return {"standings": standings, "players": players}
+
+def _looks_like_stat_line(body: str, nums: list) -> bool:
+    return bool(re.search(r"[ИГС]\s*\d|\(\w+\)|—|№", body)) and not re.search(r"\d+\s*[-:]\s*\d+", body)
+
+
+def _looks_like_club_pair(a: str, b: str) -> bool:
+    """Имена клубов без цифр и не длиннее 4 слов (отсекает табличные строки)."""
+    for x in (a, b):
+        x = x.strip()
+        if not x or any(ch.isdigit() for ch in x) or len(x.split()) > 4:
+            return False
+    return True

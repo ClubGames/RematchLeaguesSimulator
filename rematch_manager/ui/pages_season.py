@@ -271,8 +271,40 @@ class SeasonSimPage(QWidget):
         l3.addLayout(mrow)
         self.mgr_info = muted("—"); l3.addWidget(self.mgr_info)
         l3.addWidget(muted("Смена управляемого клуба доступна в любой момент (например, после сезона вы можете возглавить другой клуб). Трансферы и ручной ввод — в разделах «Составы» и «Календарь»."))
-        lay.addWidget(c3); lay.addStretch()
+        lay.addWidget(c3)
+        # --- ИИ-клубы, новые игроки, межсезонье ---
+        c4, l4 = card("ИИ-клубы: остальные команды ведут себя сами")
+        arow = QHBoxLayout()
+        self.ai_auto = QCheckBox("ИИ работает автоматически после каждого тура")
+        self.ai_auto.stateChanged.connect(lambda st: self.ctx.svc.set_ai_enabled(bool(st)))
+        b_ai = QPushButton("Ход ИИ сейчас"); b_ai.setObjectName("Primary"); b_ai.clicked.connect(self.ai_tick_ui)
+        b_off = QPushButton("Межсезонье: старение, рост/деградация, новички на рынке"); b_off.clicked.connect(self.offseason_ui)
+        for w in (self.ai_auto, b_ai, b_off): arow.addWidget(w)
+        arow.addStretch(); l4.addLayout(arow)
+        l4.addWidget(muted("ИИ-клубы сами подписывают свободных агентов и новичков, отпускают лишних ветеранов и торгуются между собой. Ваш управляемый клуб ИИ не трогает. Новые игроки разных национальностей и позиций появляются на трансферном рынке (раздел «Составы») сами — по ходу сезона и в межсезонье; очень редко — с высоким рейтингом."))
+        self.ai_log = QPlainTextEdit(); self.ai_log.setReadOnly(True); self.ai_log.setMaximumHeight(130)
+        self.ai_log.setPlaceholderText("Журнал действий ИИ-клубов появится здесь…")
+        l4.addWidget(self.ai_log)
+        lay.addWidget(c4); lay.addStretch()
         ctx.register_refresh(self.refresh)
+
+    def ai_tick_ui(self):
+        try:
+            log = self.ctx.svc.ai_manager_tick()
+            self.ai_log.setPlainText("\n".join(log) if log else "ИИ-клубы в этом ходе ничего не изменили (или автоматический ИИ выключен флажком выше).")
+        except Exception as e:
+            return _err(self, e)
+        self.ctx.changed()
+
+    def offseason_ui(self):
+        try:
+            st = self.ctx.svc.offseason()
+            self.ai_log.setPlainText(
+                f"Межсезонье выполнено: постарело игроков: {st['aged']}, выросло в рейтинге: {st['grown']}, "
+                f"деградировало: {st['declined']}, завершило карьеру: {st['retired']}, новых игроков на рынке: {st['new_agents']}.")
+        except Exception as e:
+            return _err(self, e)
+        self.ctx.changed()
 
     def set_manager_club(self):
         cid = self.mgr_combo.currentData()
@@ -295,6 +327,15 @@ class SeasonSimPage(QWidget):
         except Exception: pass
 
     def refresh(self):
+        self.ai_auto.blockSignals(True)
+        self.ai_auto.setChecked(self.ctx.svc.ai_enabled())
+        self.ai_auto.blockSignals(False)
+        if not self.ai_log.toPlainText():
+            import json as _json
+            _raw = self.ctx.get_setting("ai_last_log", "")
+            if _raw:
+                try: self.ai_log.setPlainText("\n".join(_json.loads(_raw)))
+                except Exception: pass
         sid = self.ctx.season_id()
         cur = self.mgr_combo.currentData()
         self.mgr_combo.blockSignals(True); self.mgr_combo.clear()

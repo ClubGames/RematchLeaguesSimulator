@@ -17,7 +17,8 @@ def test_main_window_all_pages(tmp_path):
     for i in range(12):
         w.stack.setCurrentIndex(i); app.processEvents()
     sid = w.ctx.season_id()
-    assert w.svc.simulate_round(sid, 1, seed=5) == 20
+    _nr = w.svc.next_round(sid) or 1
+    assert w.svc.simulate_round(sid, _nr, seed=5) == 20
     w.ctx.changed(); app.processEvents()
     tables = w.svc.division_tables(sid)
     assert len(tables) == 8
