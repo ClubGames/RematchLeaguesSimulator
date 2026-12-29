@@ -470,6 +470,15 @@ class Service:
             raise ValueError("Авторы голов хозяев не соответствуют счёту")
         if sum(g for g, _ in away_assign.values()) != away_goals:
             raise ValueError("Авторы голов гостей не соответствуют счёту")
+        # на поле — ровно трио: вратарь + авторы голов/передач не могут быть больше трёх человек,
+        # иначе четвёртый молча терял бы свои голы/пасы в статистике
+        for _side, _assign, _keeper in (("хозяев", home_assign, home_keeper_id), ("гостей", away_assign, away_keeper_id)):
+            _trio = {pid for pid, (_g, _a) in _assign.items() if _g or _a}
+            if _keeper:
+                _trio.add(_keeper)
+            if len(_trio) > 3:
+                raise ValueError(f"У команды {_side} получается больше 3 игроков: в матче Rematch на поле только трио "
+                                 "(вратарь и ещё двое). Оставьте максимум трёх участников с голами/передачами, включая вратаря.")
         winner_id = f["home_id"] if home_goals > away_goals else f["away_id"]
         if overtime:
             reg_h, reg_a = (home_goals - 1, away_goals) if winner_id == f["home_id"] else (home_goals, away_goals - 1)

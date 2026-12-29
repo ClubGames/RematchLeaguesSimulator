@@ -213,3 +213,16 @@ def test_reset_all_data_reloads_bundled_history(tmp_path):
     stats = {p["name"]: p for p in s.player_stats(s13)}
     assert (stats["Иван Ugly"]["matches"], stats["Иван Ugly"]["goals"], stats["Иван Ugly"]["assists"]) == (35, 79, 5)
     assert s.controlled_club_id() == s._club_by_name("Манчестер Сити")
+
+
+def test_enter_result_rejects_more_than_trio(env):
+    """Вратарь + три автора голов = 4 человека, а на поле только трио — ввод отклоняется,
+    а не теряет молча голы четвёртого."""
+    s, conn, sid, lid = env
+    fx = conn.execute("SELECT * FROM fixtures WHERE round=1 ORDER BY home_id LIMIT 1").fetchone()
+    home = s.club_players(fx["home_id"]); away = s.club_players(fx["away_id"])
+    with pytest.raises(ValueError, match="трио"):
+        s.enter_result(fx["id"], 3, 1,
+                       home_assign={home[3]["id"]: (1, 0), home[4]["id"]: (1, 0), home[5]["id"]: (1, 0)},
+                       away_assign={away[3]["id"]: (1, 0)},
+                       home_keeper_id=home[0]["id"], away_keeper_id=away[0]["id"])

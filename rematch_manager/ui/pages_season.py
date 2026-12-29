@@ -2,16 +2,19 @@
 from __future__ import annotations
 import random
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QSpinBox, QMessageBox, QTabWidget, QPlainTextEdit, QCheckBox)
+    QComboBox, QSpinBox, QMessageBox, QTabWidget, QPlainTextEdit, QCheckBox, QScrollArea)
 from PySide6.QtCore import Qt
 from .helpers import card, table_widget, fill_table, muted
 from .pages_main import head_label, _err
 from ..simulator import PlayerView, simulate_match
 
 class CalendarPage(QWidget):
+    """Календарь + ручной ввод результата («протокол матча»): счёт, трио на поле, авторы
+    голов/передач, вратарь и сейвы — с живой проверкой перед сохранением и автосимуляцией
+    остальных матчей тура после ввода."""
+
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
-        from PySide6.QtWidgets import QSpinBox as _SB
         root = QHBoxLayout(self); root.setContentsMargins(18, 16, 18, 16); root.setSpacing(12)
         left = QVBoxLayout()
         left.addWidget(head_label("Календарь"))
@@ -25,36 +28,81 @@ class CalendarPage(QWidget):
         row.addStretch(); left.addLayout(row)
         self.table = table_widget(["Матч", "Счёт", "Статус"])
         c, l = card("Матчи тура (ЗПЛР: 20 матчей — 10 на конференцию)"); l.addWidget(self.table); left.addWidget(c, 1)
-        root.addLayout(left, 3)
-        # --- ручной ввод результата (режим менеджера) ---
+        root.addLayout(left, 2)  # календарь уже, протокол матча шире — ввод удобнее
+        # --- ручной ввод результата (режим менеджера): протокол матча ---
         mc, ml = card("Ввести результат вручную")
-        ml.addWidget(muted("Вы сами вводите счёт и авторов голов матча своей команды (или любого матча). Ничья по правилам Rematch невозможна: при равном основном времени отметьте овертайм и счёт с разницей в 1 мяч."))
-        self.fx_combo = QComboBox(); self.fx_combo.currentIndexChanged.connect(self._build_scorers)
-        ml.addWidget(self.fx_combo)
+        ml.addWidget(muted("Вы вводите счёт и протокол своего матча (или любого другого). На поле — трио: вратарь и авторы голов/передач, максимум 3 человека в команде. Ничья невозможна: при равном основном времени отметьте овертайм и победный гол."))
+        mrow = QHBoxLayout()
+        self.btn_my = QPushButton("★ Мой матч"); self.btn_my.setToolTip("Перейти к ближайшему несыгранному матчу управляемого клуба")
+        self.btn_my.clicked.connect(self.goto_my_match)
+        self.fx_combo = QComboBox(); self.fx_combo.currentIndexChanged.connect(lambda *_: self._build_scorers())
+        self.fx_combo.setToolTip("Несыгранные матчи сезона (★ — матч управляемого клуба)")
+        mrow.addWidget(self.btn_my); mrow.addWidget(self.fx_combo, 1); ml.addLayout(mrow)
+        # счёт по центру, как в трансляции матча
+        self.lbl_home_team = QLabel("—"); self.lbl_home_team.setObjectName("TeamName")
+        self.lbl_home_team.setAlignment(Qt.AlignCenter); self.lbl_home_team.setWordWrap(True)
+        self.lbl_away_team = QLabel("—"); self.lbl_away_team.setObjectName("TeamName")
+        self.lbl_away_team.setAlignment(Qt.AlignCenter); self.lbl_away_team.setWordWrap(True)
+        self.in_hg = QSpinBox(); self.in_hg.setRange(0, 20); self.in_hg.setObjectName("ScoreSpin"); self.in_hg.setFixedWidth(74); self.in_hg.setAlignment(Qt.AlignCenter)
+        self.in_ag = QSpinBox(); self.in_ag.setRange(0, 20); self.in_ag.setObjectName("ScoreSpin"); self.in_ag.setFixedWidth(74); self.in_ag.setAlignment(Qt.AlignCenter)
+        colon = QLabel(":"); colon.setObjectName("ScoreColon"); colon.setAlignment(Qt.AlignCenter)
         srow = QHBoxLayout()
-        self.in_hg = QSpinBox(); self.in_hg.setRange(0, 20)
-        self.in_ag = QSpinBox(); self.in_ag.setRange(0, 20)
-        self.chk_ot = QCheckBox("Овертайм (золотой гол)")
-        for w in (QLabel("Голы дом:"), self.in_hg, QLabel("Голы гость:"), self.in_ag, self.chk_ot): srow.addWidget(w)
+        srow.addWidget(self.lbl_home_team, 1); srow.addWidget(self.in_hg); srow.addWidget(colon); srow.addWidget(self.in_ag); srow.addWidget(self.lbl_away_team, 1)
         ml.addLayout(srow)
-        self.home_scorers_box = QWidget(); self.home_scorers_box.setLayout(QVBoxLayout())
-        self.away_scorers_box = QWidget(); self.away_scorers_box.setLayout(QVBoxLayout())
+        orow = QHBoxLayout(); orow.addStretch()
+        self.chk_ot = QCheckBox("Овертайм — золотой гол (победа с разницей в 1 мяч)")
+        orow.addWidget(self.chk_ot); orow.addStretch(); ml.addLayout(orow)
+        self.lbl_valid = QLabel(""); self.lbl_valid.setWordWrap(True); ml.addWidget(self.lbl_valid)
+        # авторы голов/передач хозяев и гостей
         pair = QHBoxLayout()
-        ch, lh2 = card("Авторы голов хозяев (Г / П)"); lh2.addWidget(self.home_scorers_box); pair.addWidget(ch)
-        ca, la2 = card("Авторы голов гостей (Г / П)"); la2.addWidget(self.away_scorers_box); pair.addWidget(ca)
-        ml.addLayout(pair, 1)
-        krow = QHBoxLayout()
+        ch, self.home_scorers_box = self._scorer_card("Хозяева: голы / пасы")
+        ca, self.away_scorers_box = self._scorer_card("Гости: голы / пасы")
+        pair.addWidget(ch, 1); pair.addWidget(ca, 1); ml.addLayout(pair, 1)
+        # вратари и сейвы
         self.home_keeper = QComboBox(); self.away_keeper = QComboBox()
-        self.home_saves = QSpinBox(); self.home_saves.setRange(0, 60)
-        self.away_saves = QSpinBox(); self.away_saves.setRange(0, 60)
-        for w in (QLabel("Вратарь хозяев:"), self.home_keeper, QLabel("Сейвы:"), self.home_saves,
-                  QLabel("Вратарь гостей:"), self.away_keeper, QLabel("Сейвы:"), self.away_saves): krow.addWidget(w)
-        ml.addLayout(krow)
-        b_save = QPushButton("Сохранить введённый результат", ); b_save.setObjectName("Primary"); b_save.clicked.connect(self.save_manual)
-        ml.addWidget(b_save)
-        root.addWidget(mc, 2)
-        self._scorer_spins = {}
+        self.home_saves = QSpinBox(); self.home_saves.setRange(0, 60); self.home_saves.setFixedWidth(72)
+        self.away_saves = QSpinBox(); self.away_saves.setRange(0, 60); self.away_saves.setFixedWidth(72)
+        self.lbl_home_conceded = QLabel("(пропустил: 0)"); self.lbl_home_conceded.setObjectName("Muted")
+        self.lbl_away_conceded = QLabel("(пропустил: 0)"); self.lbl_away_conceded.setObjectName("Muted")
+        kh = QHBoxLayout()
+        kh.addWidget(QLabel("Вратарь хозяев:")); kh.addWidget(self.home_keeper, 1); kh.addWidget(QLabel("Сейвы:")); kh.addWidget(self.home_saves); kh.addWidget(self.lbl_home_conceded)
+        ml.addLayout(kh)
+        ka = QHBoxLayout()
+        ka.addWidget(QLabel("Вратарь гостей:")); ka.addWidget(self.away_keeper, 1); ka.addWidget(QLabel("Сейвы:")); ka.addWidget(self.away_saves); ka.addWidget(self.lbl_away_conceded)
+        ml.addLayout(ka)
+        self.chk_sim_rest = QCheckBox("После ввода симулировать остальные матчи этого тура")
+        self.chk_sim_rest.setChecked(True)
+        self.chk_sim_rest.setToolTip("Ваш матч введён вручную — остальные команды тура программа сыграет сама (как при симуляции тура)")
+        ml.addWidget(self.chk_sim_rest)
+        brow = QHBoxLayout()
+        self.b_save = QPushButton("Сохранить результат"); self.b_save.setObjectName("Primary"); self.b_save.clicked.connect(self.save_manual)
+        b_clear = QPushButton("Сбросить ввод"); b_clear.clicked.connect(self.reset_manual)
+        brow.addWidget(self.b_save); brow.addWidget(b_clear); brow.addStretch(); ml.addLayout(brow)
+        ml.addWidget(muted("Голы авторов должны в сумме давать счёт своей команды. Сейвы и пропущенные мячи запишутся вратарю, голы и пасы — авторам; в трио максимум 3 участника с голами/передачами, включая вратаря."))
+        root.addWidget(mc, 3)
+        self._scorer_spins = {}; self._keeper_default = {}
+        self._last_fid = "__none__"; self._building = False
+        self.in_hg.valueChanged.connect(self._on_score_changed)
+        self.in_ag.valueChanged.connect(self._on_score_changed)
+        self.chk_ot.toggled.connect(lambda *_: self._validate_manual())
+        self.home_keeper.currentIndexChanged.connect(lambda *_: self._validate_manual())
+        self.away_keeper.currentIndexChanged.connect(lambda *_: self._validate_manual())
         ctx.register_refresh(self.refresh)
+
+    def _scorer_card(self, title):
+        c, l = card(title)
+        hdr = QHBoxLayout()
+        for txt, fixed in (("Игрок", 0), ("Голы", 54), ("Пасы", 54)):
+            h = QLabel(txt); h.setObjectName("Muted")
+            if fixed:
+                h.setFixedWidth(fixed); h.setAlignment(Qt.AlignCenter)
+            hdr.addWidget(h, 1 if not fixed else 0)
+        l.addLayout(hdr)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        box = QWidget(); box.setLayout(QVBoxLayout())
+        box.layout().setContentsMargins(2, 4, 2, 4); box.layout().setSpacing(3)
+        scroll.setWidget(box); l.addWidget(scroll, 1)
+        return c, box
 
     def refresh(self):
         sid = self.ctx.season_id()
@@ -70,37 +118,93 @@ class CalendarPage(QWidget):
                                  f"{r['hg']}:{r['ag']}" + (" ОТ" if r["ot"] else "") if r["hg"] is not None else "—",
                                  "Сыгран" if r["match_id"] else "Не сыгран"] for r in rows])
         start = self.ctx.svc.season_start_round(sid)
+        controlled = self.ctx.svc.controlled_club_id()
+        prev_fid = self.fx_combo.currentData()
         self.fx_combo.blockSignals(True); self.fx_combo.clear()
         self._fx_names = names
+        items = []
         for f in self.ctx.conn.execute(
-                "SELECT * FROM fixtures WHERE season_id=? AND match_id IS NULL AND round>=? ORDER BY round, home_id LIMIT 200", (sid, start)):
-            self.fx_combo.addItem(f"Тур {f['round']}: {names.get(f['home_id'],'?')} — {names.get(f['away_id'],'?')}", f["id"])
+                "SELECT * FROM fixtures WHERE season_id=? AND match_id IS NULL AND round>=? ORDER BY round, home_id LIMIT 400", (sid, start)):
+            is_mine = controlled is not None and controlled in (f["home_id"], f["away_id"])
+            self.fx_combo.addItem(f"{'★ ' if is_mine else ''}Тур {f['round']}: {names.get(f['home_id'],'?')} — {names.get(f['away_id'],'?')}", f["id"])
+            items.append((f["id"], is_mine))
+        pick = 0
+        for i, (fid, is_mine) in enumerate(items):
+            if fid == prev_fid:
+                pick = i; break
+        else:
+            for i, (fid, is_mine) in enumerate(items):
+                if is_mine:
+                    pick = i; break
+        if items: self.fx_combo.setCurrentIndex(pick)
         self.fx_combo.blockSignals(False)
         self._build_scorers()
 
     def _build_scorers(self, *_a):
-        for box in (self.home_scorers_box, self.away_scorers_box):
-            lay = box.layout()
-            while lay.count():
-                w = lay.takeAt(0).widget()
-                if w: w.deleteLater()
-        self._scorer_spins = {}
-        fid = self.fx_combo.currentData()
-        if not fid: return
-        f = self.ctx.conn.execute("SELECT * FROM fixtures WHERE id=?", (fid,)).fetchone()
-        for side, (cid, box, keeper_combo) in enumerate((
-                (f["home_id"], self.home_scorers_box, self.home_keeper),
-                (f["away_id"], self.away_scorers_box, self.away_keeper))):
-            keeper_combo.clear()
-            for p in self.ctx.svc.club_players(cid):
-                keeper_combo.addItem(p["name"], p["id"])
-                if not p["available"]: continue
-                from PySide6.QtWidgets import QSpinBox as _SB
-                r = QHBoxLayout()
-                gs = _SB(); gs.setRange(0, 15); as_ = _SB(); as_.setRange(0, 15)
-                r.addWidget(QLabel(p["name"])); r.addWidget(gs); r.addWidget(as_); r.addStretch()
-                wrap = QWidget(); wrap.setLayout(r); box.layout().addWidget(wrap)
-                self._scorer_spins[(side, p["id"])] = (gs, as_)
+        if getattr(self, "_building", False):
+            return
+        self._building = True
+        try:
+            for box in (self.home_scorers_box, self.away_scorers_box):
+                lay = box.layout()
+                while lay.count():
+                    w = lay.takeAt(0).widget()
+                    if w:
+                        # сразу прячем и отсоединяем: отложенное удаление иначе рисует старые
+                        # строки поверх новых при перестройке списка
+                        w.hide(); w.setParent(None); w.deleteLater()
+            self._scorer_spins = {}
+            fid = self.fx_combo.currentData()
+            if fid != self._last_fid:
+                self._reset_score_inputs()
+            self._last_fid = fid
+            if not fid:
+                self.lbl_home_team.setText("—"); self.lbl_away_team.setText("—")
+                return
+            f = self.ctx.conn.execute("SELECT * FROM fixtures WHERE id=?", (fid,)).fetchone()
+            if f is None:
+                return
+            names = getattr(self, "_fx_names", {}) or {r["id"]: r["name"] for r in self.ctx.conn.execute("SELECT id,name FROM clubs")}
+            self.lbl_home_team.setText(names.get(f["home_id"], "?"))
+            self.lbl_away_team.setText(names.get(f["away_id"], "?"))
+            pos_short = {"Вратарь": "ВР", "Защитник": "ЗАЩ", "Полузащитник": "ПЗ", "Нападающий": "НАП"}
+            for side, (cid, box, keeper_combo) in enumerate((
+                    (f["home_id"], self.home_scorers_box, self.home_keeper),
+                    (f["away_id"], self.away_scorers_box, self.away_keeper))):
+                players = self.ctx.svc.club_players(cid)
+                # вратарь: сначала доступные голкиперы, потом остальные (вратарь по факту — игрок с сейвами)
+                keeper_combo.clear()
+                by_pos = sorted(players, key=lambda p: (p["position"] != "Вратарь", not p["available"], p["number"]))
+                for p in by_pos:
+                    keeper_combo.addItem(f"№{p['number']} {p['name']}", p["id"])
+                default_idx = next((i for i, p in enumerate(by_pos) if p["position"] == "Вратарь" and p["available"]), 0)
+                if keeper_combo.count():
+                    keeper_combo.setCurrentIndex(default_idx)
+                self._keeper_default[side] = keeper_combo.currentIndex()
+                for p in players:
+                    r = QHBoxLayout(); r.setContentsMargins(2, 2, 2, 2); r.setSpacing(6)
+                    label = f"№{p['number']}  {p['name']}  ·  {pos_short.get(p['position'], p['position'])}"
+                    if not p["available"]:
+                        label += "  (недоступен)"
+                    lbl = QLabel(label)
+                    lbl.setWordWrap(False); lbl.setMinimumWidth(0)
+                    from PySide6.QtGui import QFontMetrics as _FM
+                    lbl.setText(_FM(lbl.font()).elidedText(label, Qt.ElideRight, 150))
+                    if not p["available"]:
+                        lbl.setStyleSheet("color:#64748f")
+                    gs = QSpinBox(); gs.setRange(0, 15); gs.setFixedWidth(54); gs.setAlignment(Qt.AlignCenter)
+                    as_ = QSpinBox(); as_.setRange(0, 15); as_.setFixedWidth(54); as_.setAlignment(Qt.AlignCenter)
+                    if not p["available"]:
+                        gs.setEnabled(False); as_.setEnabled(False)
+                    gs.valueChanged.connect(lambda *_: self._validate_manual())
+                    as_.valueChanged.connect(lambda *_: self._validate_manual())
+                    r.addWidget(lbl, 1); r.addWidget(gs); r.addWidget(as_)
+                    wrap = QWidget(); wrap.setLayout(r); wrap.setMinimumHeight(32); box.layout().addWidget(wrap)
+                    self._scorer_spins[(side, p["id"])] = (gs, as_)
+                box.layout().addStretch()
+        finally:
+            self._building = False
+        self._validate_manual()
 
     def _collect(self, side):
         out = {}
@@ -108,6 +212,74 @@ class CalendarPage(QWidget):
             if sd == side and (gs.value() or as_.value()):
                 out[pid] = (gs.value(), as_.value())
         return out
+
+    def _reset_score_inputs(self):
+        self.in_hg.setValue(0); self.in_ag.setValue(0)
+        self.chk_ot.setChecked(False)
+        self.home_saves.setValue(0); self.away_saves.setValue(0)
+
+    def _on_score_changed(self, *_a):
+        self._validate_manual()
+
+    def _validate_manual(self):
+        if getattr(self, "_building", False):
+            return
+        hg, ag, ot = self.in_hg.value(), self.in_ag.value(), self.chk_ot.isChecked()
+        self.lbl_home_conceded.setText(f"(пропустил: {ag})")
+        self.lbl_away_conceded.setText(f"(пропустил: {hg})")
+        problems = []
+        fid = self.fx_combo.currentData()
+        if not fid:
+            problems.append("нет несыгранных матчей для ввода")
+        ha, aa = self._collect(0), self._collect(1)
+        if hg == ag:
+            problems.append("ничья невозможна — укажите победный гол и отметьте овертайм")
+        elif ot and abs(hg - ag) != 1:
+            problems.append("в овертайме разница счёта — ровно 1 мяч (золотой гол)")
+        h_assigned = sum(g for g, _a in ha.values()); a_assigned = sum(g for g, _a in aa.values())
+        if h_assigned != hg:
+            problems.append(f"голы хозяев: распределено {h_assigned} из {hg}")
+        if a_assigned != ag:
+            problems.append(f"голы гостей: распределено {a_assigned} из {ag}")
+        for side_name, assign, keeper_combo in (("хозяев", ha, self.home_keeper), ("гостей", aa, self.away_keeper)):
+            trio = {pid for pid, (g, a) in assign.items() if g or a}
+            kid = keeper_combo.currentData()
+            if kid:
+                trio.add(kid)
+            if len(trio) > 3:
+                problems.append(f"у {side_name} больше 3 участников трио (вратарь + авторы) — максимум 3")
+        if problems:
+            self.lbl_valid.setText("✗ " + "; ".join(problems) + ".")
+            self.lbl_valid.setStyleSheet("color:#f87171;font-weight:600")
+            self.b_save.setEnabled(False)
+        else:
+            extra = " (овертайм, золотой гол)" if ot else ""
+            self.lbl_valid.setText(f"✓ Можно сохранять: {hg}:{ag}{extra}, голы распределены полностью.")
+            self.lbl_valid.setStyleSheet("color:#34d399;font-weight:600")
+            self.b_save.setEnabled(True)
+
+    def reset_manual(self):
+        for gs, as_ in self._scorer_spins.values():
+            gs.setValue(0); as_.setValue(0)
+        self._reset_score_inputs()
+        for side, combo in enumerate((self.home_keeper, self.away_keeper)):
+            if side in self._keeper_default and combo.count():
+                combo.setCurrentIndex(self._keeper_default[side])
+        self._validate_manual()
+
+    def goto_my_match(self):
+        cid = self.ctx.svc.controlled_club_id()
+        if not cid:
+            QMessageBox.information(self, "Мой матч", "Управляемый клуб не выбран. Выберите его на Главной карточкой «Мой клуб» или в «Симуляции сезона».")
+            return
+        names = getattr(self, "_fx_names", {})
+        for i in range(self.fx_combo.count()):
+            fid = self.fx_combo.itemData(i)
+            f = self.ctx.conn.execute("SELECT home_id, away_id FROM fixtures WHERE id=?", (fid,)).fetchone()
+            if f and cid in (f["home_id"], f["away_id"]):
+                self.fx_combo.setCurrentIndex(i)
+                return
+        QMessageBox.information(self, "Мой матч", "Ближайших несыгранных матчей управляемого клуба в списке нет.")
 
     def goto_next(self):
         sid = self.ctx.season_id()
@@ -128,15 +300,30 @@ class CalendarPage(QWidget):
     def save_manual(self):
         fid = self.fx_combo.currentData()
         if not fid: return QMessageBox.warning(self, "Ошибка", "Нет несыгранных матчей для ввода")
+        f = self.ctx.conn.execute("SELECT * FROM fixtures WHERE id=?", (fid,)).fetchone()
         try:
             self.ctx.svc.enter_result(
                 fid, self.in_hg.value(), self.in_ag.value(), overtime=self.chk_ot.isChecked(),
                 home_assign=self._collect(0), away_assign=self._collect(1),
                 home_keeper_id=self.home_keeper.currentData(), away_keeper_id=self.away_keeper.currentData(),
                 home_saves=self.home_saves.value(), away_saves=self.away_saves.value())
-            QMessageBox.information(self, "Готово", "Результат введён вручную и сохранён.")
-        except Exception as e: _err(self, e)
+        except Exception as e:
+            _err(self, e)
+            return
+        simmed = 0
+        if self.chk_sim_rest.isChecked() and f is not None:
+            try:
+                simmed = self.ctx.svc.simulate_round(f["season_id"], f["round"])
+            except Exception as e:
+                _err(self, e)
         self.ctx.changed()
+        msg = "Результат введён вручную и сохранён."
+        if self.chk_sim_rest.isChecked():
+            if simmed:
+                msg += f"\nОстальные матчи тура {f['round']} просимулированы: {simmed}."
+            else:
+                msg += f"\nДругих несыгранных матчей в туре {f['round']} не осталось."
+        QMessageBox.information(self, "Готово", msg)
 
 def left_row_add(row, w):
     row.addWidget(w)
