@@ -96,7 +96,15 @@ def test_import_history_12_13(tmp_path):
     ugly = conn.execute("SELECT * FROM players WHERE last_name='Ugly'").fetchone()
     assert ugly is not None and ugly["club_id"] == s._club_by_name("Манчестер Сити")
     stats = {p["name"]: p for p in s.player_stats(s13)}
-    assert stats["Иван Ugly"]["goals"] == 57 and stats["Иван Ugly"]["matches"] == 28  # по ZPLR_S13_stats (актуальная статистика сезона 13)
+    # полная статистика «Сити» сезона 13 из файла истории (все турниры) приоритетнее ZPLR_S13_stats
+    assert stats["Иван Ugly"]["goals"] == 79 and stats["Иван Ugly"]["matches"] == 35 and stats["Иван Ugly"]["assists"] == 5
+    city_s13_full = {  # имя -> (матчи, голы, передачи, сейвы, пропущено) — таблица пользователя
+        "Элдон Пирс": (18, 5, 16, 30, 23), "Брам Холлис": (10, 5, 7, 5, 5), "Иван Ugly": (35, 79, 5, 6, 0),
+        "Марко Дзанетти": (17, 5, 18, 35, 24), "Киллиан Ферран": (10, 7, 9, 14, 4), "Корри Вейн": (10, 5, 3, 16, 9),
+        "Рафаэль Дорн": (3, 0, 2, 0, 4), "Ренато Вальдес": (2, 1, 2, 3, 5)}
+    for nm, (m, g, a, sv, cn) in city_s13_full.items():
+        r = stats[nm]
+        assert (r["matches"], r["goals"], r["assists"], r["saves"], r["conceded"]) == (m, g, a, sv, cn), nm
     assert conn.execute("SELECT COUNT(*) n FROM matches WHERE stage='historical'").fetchone()["n"] >= 560  # все матчи туров 1–28 из ZPLR_S13
     assert s.controlled_club_id() == s._club_by_name("Манчестер Сити")
     # идемпотентность
@@ -165,3 +173,43 @@ def test_season1_placeholder_removed_by_migration(tmp_path):
     s.ensure_bundled_history()
     nums = [x["number"] for x in s.seasons(lid)]
     assert 1 not in nums and 7 in nums and 13 in nums
+
+
+def test_existing_db_city_stats_get_corrected_by_migration(tmp_path):
+    """База, где Ugly уже числится 28/57 (цифры только-лиги из ZPLR_S13_stats), сама
+    исправляется до полной статистики 35/79 при следующем запуске (ensure_bundled_history)."""
+    if not (Path(__file__).parent.parent / "ЗПЛРвсяИстория.txt").exists():
+        pytest.skip("нет исторического файла")
+    conn = connect(tmp_path / "cityfix.db"); lid = seed_zplr(conn); s = Service(conn)
+    assert s.ensure_bundled_history() is True
+    s13 = [x for x in s.seasons(lid) if x["number"] == 13][0]["id"]
+    ugly = conn.execute("SELECT id FROM players WHERE last_name='Ugly'").fetchone()["id"]
+    # портим офсет обратно в «старые» цифры и снимаем флаг исправления — как в базе от прошлого EXE
+    conn.execute("UPDATE player_stat_offsets SET matches=28, goals=57, assists=3, saves=3, conceded=0 WHERE season_id=? AND player_id=?", (s13, ugly))
+    conn.execute("DELETE FROM settings WHERE key='city_s13_stats_v1'")
+    conn.commit()
+    assert s.player_stats(s13)[0]["goals"] >= 57  # ещё не исправлено (или другой игрок впереди — проверяем офсет напрямую)
+    off = conn.execute("SELECT matches, goals, assists FROM player_stat_offsets WHERE season_id=? AND player_id=?", (s13, ugly)).fetchone()
+    assert (off["matches"], off["goals"], off["assists"]) == (28, 57, 3)
+    s.ensure_bundled_history()  # повторный запуск = миграция при старте приложения
+    off = conn.execute("SELECT matches, goals, assists, saves, conceded FROM player_stat_offsets WHERE season_id=? AND player_id=?", (s13, ugly)).fetchone()
+    assert (off["matches"], off["goals"], off["assists"], off["saves"], off["conceded"]) == (35, 79, 5, 6, 0)
+
+def test_reset_all_data_reloads_bundled_history(tmp_path):
+    """Кнопка «Сбросить все данные»: база очищается и вшитая история загружается заново."""
+    conn = connect(tmp_path / "reset.db"); lid = seed_zplr(conn); s = Service(conn)
+    if s.bundled_history_text() is None:
+        pytest.skip("нет вшитой истории")
+    assert s.ensure_bundled_history() is True
+    sid1 = s.create_season(lid, 99, "Мусорный сезон"); s.build_calendar(sid1, "conference")
+    s.simulate_round(sid1, 1, seed=1)
+    new_lid = s.reset_all_data()
+    assert new_lid and new_lid == conn.execute("SELECT id FROM leagues WHERE kind='zplr'").fetchone()["id"]
+    nums = [x["number"] for x in s.seasons(new_lid)]
+    assert nums == [7, 8, 9, 10, 11, 12, 13]  # мусорный сезон 99 ушёл, история — как при первом запуске
+    s13 = [x for x in s.seasons(new_lid) if x["number"] == 13][0]["id"]
+    assert s.next_round(s13) == 29
+    assert conn.execute("SELECT COUNT(*) n FROM matches WHERE stage='regular'").fetchone()["n"] == 0
+    stats = {p["name"]: p for p in s.player_stats(s13)}
+    assert (stats["Иван Ugly"]["matches"], stats["Иван Ugly"]["goals"], stats["Иван Ugly"]["assists"]) == (35, 79, 5)
+    assert s.controlled_club_id() == s._club_by_name("Манчестер Сити")

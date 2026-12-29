@@ -440,6 +440,10 @@ class SettingsPage(QWidget):
         self.chk_dev.toggled.connect(lambda v: ctx.set_setting("develop_between_seasons", "1" if v else "0"))
         btn_dev = QPushButton("Применить развитие сейчас (ко всем активным игрокам)"); btn_dev.clicked.connect(self.apply_dev)
         l2.addWidget(self.chk_dev); l2.addWidget(btn_dev); lay.addWidget(c2)
+        c3, l3 = card("Сброс данных")
+        l3.addWidget(muted("Полный сброс: все лиги, сезоны, результаты, трансферы и настройки будут УДАЛЕНЫ, а программа заново загрузит встроенную историю ЗПЛР (сезоны 7–13, сезон 13 продолжается с 29-го тура). Перед сбросом автоматически делается резервная копия текущей базы в папку backups — вернуть её можно кнопкой «Восстановить из копии…» выше."))
+        btn_reset = QPushButton("Сбросить все данные…"); btn_reset.setObjectName("Danger"); btn_reset.clicked.connect(self.reset_data)
+        l3.addWidget(btn_reset); lay.addWidget(c3)
         lay.addWidget(muted("Обновление программы не удаляет данные: база лежит в %LOCALAPPDATA%\\RematchLeagueManager (Windows)."))
         lay.addStretch(); ctx.register_refresh(lambda: None)
 
@@ -462,6 +466,31 @@ class SettingsPage(QWidget):
         fn, _ = QFileDialog.getOpenFileName(self, "Выберите файл резервной копии (.db)", str(self.ctx.data_dir), "SQLite (*.db)")
         if fn:
             QMessageBox.warning(self, "Восстановление", "Закройте программу, замените файл базы на выбранный и запустите снова.\nФайл не перемещён автоматически во избежание потери данных.")
+
+    def reset_data(self):
+        ans = QMessageBox.question(self, "Сбросить все данные?",
+            "ВНИМАНИЕ: все лиги, сезоны, результаты матчей, трансферы и настройки будут удалены, "
+            "а программа заново загрузит встроенную историю ЗПЛР (сезоны 7–13, старт с 29-го тура).\n\n"
+            "Перед сбросом будет автоматически сделана резервная копия текущей базы в папку backups — "
+            "её можно вернуть кнопкой «Восстановить из копии…».\n\nПродолжить сброс?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            backup_path = self.ctx.svc.backup(self.ctx.db_path, self.ctx.data_dir / "backups")
+        except Exception as e:
+            _err(self, e)
+            QMessageBox.warning(self, "Сброс отменён", "Не удалось сделать резервную копию текущей базы — сброс не выполнен, данные не тронуты.")
+            return
+        try:
+            self.ctx.svc.reset_all_data()
+        except Exception as e:
+            _err(self, e)
+            return
+        self.ctx.reload_leagues()
+        QMessageBox.information(self, "Данные сброшены",
+            f"Все данные удалены, встроенная история ЗПЛР загружена заново (сезоны 7–13, текущий — 13-й, старт с 29-го тура).\n\n"
+            f"Резервная копия старой базы сохранена:\n{backup_path}")
 
     def apply_dev(self):
         conn = self.ctx.conn

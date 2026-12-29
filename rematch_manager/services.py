@@ -323,6 +323,33 @@ class Service:
         self.c.backup(dest); dest.close()
         return dst
 
+    def reset_all_data(self):
+        """Полный сброс данных: все таблицы очищаются, лига ЗПЛР и вшитая история (сезоны 7–13)
+        загружаются заново, как при первом запуске. Вызывается из Настроек ПОСЛЕ резервной копии
+        и подтверждения пользователя. Возвращает league_id пересозданной лиги."""
+        self.c.commit()
+        tables = [r["name"] for r in self.c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        # PRAGMA foreign_keys действует только вне транзакции — коммит выше не случаен
+        self.c.execute("PRAGMA foreign_keys=OFF")
+        try:
+            for t in tables:
+                self.c.execute(f'DELETE FROM "{t}"')
+            if self.c.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
+                self.c.execute("DELETE FROM sqlite_sequence")
+            self.c.commit()
+        finally:
+            self.c.execute("PRAGMA foreign_keys=ON")
+        from .seed import seed_zplr
+        lid = seed_zplr(self.c)
+        self.c.commit()
+        self.ensure_bundled_history()
+        # как при первом запуске в главном окне: если сезонов нет (нет текста истории) — пустой Сезон 7
+        if lid and not self.seasons(lid):
+            sid = self.create_season(lid, 7, "Сезон 7")
+            self.build_calendar(sid, "conference")
+        return lid
+
     def export_json(self, path: Path):
         data = {"exported_at": datetime.now().isoformat(), "tables": {}}
         for t in ("leagues", "seasons", "conferences", "divisions", "clubs", "players",
@@ -689,6 +716,13 @@ class Service:
         except Exception as e:
             self._warn("ZPLR_S13", None, f"Импорт файлов S13 не удался: {e}")
             self.c.commit()
+        # полная статистика «Сити» в сезоне 13 (файл истории) — приоритетнее цифр из ZPLR_S13_stats;
+        # чинит уже созданные базы, где Ugly числился 28/57 вместо 35/79
+        try:
+            self._apply_city_s13_stats(text)
+        except Exception as e:
+            self._warn("ЗПЛРвсяИстория.txt", None, f"Не удалось внести полную статистику «Манчестер Сити» (сезон 13): {e}")
+            self.c.commit()
 
 
     def _seed_fictional_keys(self):
@@ -836,6 +870,65 @@ class Service:
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s12_player_offsets','1')")
         self.c.commit()
 
+    def _apply_city_s13_stats(self, text: str | None = None, force: bool = False):
+        """Офсеты игроков «Манчестер Сити» в сезоне 13 — по ПОЛНОЙ таблице из файла истории
+        («Общая статистика Манчестер Сити в сезоне 13», все турниры; у Ugly 35 матчей / 79 голов / 5 передач),
+        а НЕ по ZPLR_S13_stats (там только лига после 28 туров: 28/57/3). Цифры остальных клубов из
+        ZPLR_S13_stats не трогаются. Идемпотентно по флагу city_s13_stats_v1 (force — переприменить)."""
+        if not force and self.c.execute("SELECT value FROM settings WHERE key='city_s13_stats_v1'").fetchone():
+            return 0
+        league = self._zplr_league()
+        if league is None:
+            return 0
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (league["id"],)).fetchone()
+        if s13 is None:
+            return 0  # сезон 13 ещё не создан (свежая база до импорта истории) — флаг не ставим
+        city_id = self._club_by_name("Манчестер Сити")
+        if not city_id:
+            return 0
+        # канонические цифры со скрина пользователя / файла истории: имя -> (матчи, голы, передачи, сейвы, пропущено)
+        full = {
+            "Элдон Пирс": (18, 5, 16, 30, 23),
+            "Брам Холлис": (10, 5, 7, 5, 5),
+            "Иван Ugly": (35, 79, 5, 6, 0),
+            "Марко Дзанетти": (17, 5, 18, 35, 24),
+            "Киллиан Ферран": (10, 7, 9, 14, 4),
+            "Корри Вейн": (10, 5, 3, 16, 9),
+            "Рафаэль Дорн": (3, 0, 2, 0, 4),
+            "Ренато Вальдес": (2, 1, 2, 3, 5),
+        }
+        if text is None:
+            try:
+                text = self.bundled_history_text()
+            except Exception:
+                text = None
+        if text:
+            try:
+                from .history_import import parse_city_stats_table
+                for st in parse_city_stats_table(text.splitlines()):
+                    full[st["name"]] = (st["matches"], st["goals"], st["assists"], st["saves"], st["conceded"])
+            except Exception:
+                pass
+        n = 0
+        for name, (m, g, a, sv, cn) in full.items():
+            prow = self._find_player_at(city_id, name)
+            pid = prow["id"] if prow else None
+            if pid is None and name.split()[-1] == "Ugly":
+                r = self.c.execute("SELECT id FROM players WHERE last_name='Ugly'").fetchone()
+                pid = r["id"] if r else None
+            if pid is None:
+                continue
+            self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots)"
+                           " VALUES(?,?,?,?,?,?,?,0)", (s13["id"], pid, m, g, a, sv, cn))
+            n += 1
+        if n:
+            self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('city_s13_stats_v1','1')")
+            self._warn("ЗПЛРвсяИстория.txt", 7835, "Статистика игроков «Манчестер Сити» в сезоне 13 внесена по полной таблице "
+                     "из файла истории (все турниры; Иван Ugly — 35 матчей / 79 голов / 5 передач) — она имеет приоритет над "
+                     "цифрами только-лиги из ZPLR_S13_stats (28 матчей / 57 голов), которые остаются у остальных клубов.")
+            self.c.commit()
+        return n
+
     # ---------- файлы ZPLR_S13 (результаты всех матчей + статистика игроков/таблицы) ----------
     def bundled_s13_texts(self):
         import sys as _sys
@@ -982,6 +1075,8 @@ class Service:
                     self.c.execute("UPDATE fixtures SET match_id=? WHERE id=?", (mid, fx["id"]))
                 summary["matches"] += 1
             self._warn(source_name, None, f"Файлы S13 (результаты): матчей внесено {summary['matches']}, пропущено {summary['skipped']}.")
+        # полная статистика «Сити» из файла истории приоритетнее цифр лиги из ZPLR_S13_stats
+        self._apply_city_s13_stats(force=True)
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s13_files_imported','1')")
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s13_files_imported_v2','1')")
         self.c.commit()
