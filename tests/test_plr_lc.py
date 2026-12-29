@@ -41,7 +41,12 @@ def test_plr_and_lc_bundled_on_fresh_import(env):
     assert conn.execute("SELECT COUNT(*) n FROM historical_tables WHERE season_id=?", (pseasons[13]["id"],)).fetchone()["n"] == 20
     ptu = s._club_by_name("ПТУ")
     ptu_names = [r[0] for r in conn.execute("SELECT last_name FROM players WHERE club_id=?", (ptu,))]
-    assert "Кокос" in ptu_names and "Бай" in ptu_names
+    assert "Кокос" not in ptu_names  # Пожилой Кокос отсечён лимитом 8 — свободный агент (Молодой Кокос — LTIR в «Сибири-2»)
+    _mk = conn.execute("SELECT p.is_ltir, c.name cn FROM players p JOIN clubs c ON c.id=p.club_id WHERE p.first_name='Молодой' AND p.last_name='Кокос'").fetchone()
+    assert _mk["is_ltir"] == 1 and _mk["cn"] == "Сибирь-2"
+    assert "Бай" not in ptu_names  # сверх лимита 8 без LTIR — Джордж Бай на рынке свободных агентов
+    assert conn.execute("SELECT club_id FROM players WHERE last_name='Бай'").fetchone()[0] is None
+    assert s.squad_counts(ptu)["nonltir"] == 8
     # таблицы строго по лигам: у ЗПЛР 8 дивизионов, у ПЛР одна таблица на 20
     z13 = [x for x in s.seasons(lid) if x["number"] == 13][0]["id"]
     assert len(s.division_tables(z13)) == 8
@@ -149,7 +154,13 @@ def test_s13_squads_from_user_files(env):
     ptu = svc._club_by_name("ПТУ")
     pt = {(p["first_name"] + " " + p["last_name"]).strip()
           for p in conn.execute("SELECT first_name,last_name FROM players WHERE club_id=?", (ptu,))}
-    assert {"Пожилой Кокос", "Джордж Бай", "Уил Мор", "Иван Ковалев"} <= pt
+    assert {"Уил Мор", "Иван Ковалев"} <= pt
+    # сверх лимита 8 (Бай, Пожилой Кокос) — свободные агенты; Молодой Кокос — LTIR вне лимита
+    assert svc.squad_counts(ptu)["nonltir"] == 8
+    _kokos = conn.execute("SELECT is_ltir FROM players WHERE first_name='Молодой' AND last_name='Кокос'").fetchone()
+    assert _kokos["is_ltir"] == 1
+    for _ln in ("Бай",):
+        assert conn.execute("SELECT club_id FROM players WHERE last_name=?", (_ln,)).fetchone()[0] is None
     rowen = conn.execute("SELECT c.name cn FROM players p JOIN clubs c ON c.id=p.club_id "
                          "WHERE p.last_name='Роуэн'").fetchone()
     assert rowen["cn"] == "Реал Мадрид"
@@ -215,13 +226,18 @@ def test_s13_squads_audit_and_contracts(env):
     # свободные агенты из обоих файлов — ровно шестеро, все без клуба и без контракта
     free = {(p["first_name"] + " " + p["last_name"]).strip()
             for p in conn.execute("SELECT first_name,last_name FROM players WHERE club_id IS NULL")}
-    assert free == {"Вэй Тарн", "Ромен Женев", "Альваро Мендес", "Лука Ферретти", "Павел Орлов", "Денис Черышев"}
+    # 6 агентов из файлов + отсечённые лимитом 8 старые игроки ПТУ (Бай, Пожилой Кокос)
+    assert free == {"Вэй Тарн", "Ромен Женев", "Альваро Мендес", "Лука Ферретти", "Павел Орлов", "Денис Черышев",
+                    "Джордж Бай", "Пожилой Кокос"}
 
 
 def test_sign_free_agent_and_swap(env):
     """Подписание («сайн») отдельно от трансфера/обмена."""
     s, conn, lid = env
     city = s._club_by_name("Манчестер Сити")
+    # Сити по файлу ровно у потолка и лимита 8 — сначала освобождаем место/деньги
+    _weak = min((q for q in s.club_players(city) if q["position"] != "Вратарь"), key=lambda q: q["salary"])
+    s.release_player(_weak["id"])
     tarn = conn.execute("SELECT id FROM players WHERE last_name='Тарн'").fetchone()["id"]
     before = s.club_budget(city)
     bonus = s.sign_free_agent(city, tarn, years=3, salary=120000)
@@ -236,9 +252,12 @@ def test_sign_free_agent_and_swap(env):
         raise AssertionError("нужна была ошибка")
     except ValueError:
         pass
-    # обмен игроками с доплатой
-    a = conn.execute("SELECT id FROM players WHERE club_id=? ORDER BY id LIMIT 1", (city,)).fetchone()["id"]
-    b = real_player
+    # обмен игроками с доплатой: равные зарплаты и полевые — потолок и вратари не нарушаются с обеих сторон
+    _city_fg = [q for q in s.club_players(city) if q["position"] != "Вратарь"]
+    _real_fg = [q for q in s.club_players(real) if q["position"] != "Вратарь"]
+    _pair = next(((x, y) for x in _city_fg for y in _real_fg if x["salary"] == y["salary"]), None)
+    assert _pair is not None, "нет пары полевых с равной зарплатой для обмена в тесте"
+    a, b = _pair[0]["id"], _pair[1]["id"]
     cash = 50000
     ba, bb = s.club_budget(city), s.club_budget(real)
     s.swap_players(city, a, real, b, cash_a_to_b=cash)
@@ -255,7 +274,8 @@ def test_offseason_contract_expiry_and_market(env):
     st = s.offseason(seed=5)
     assert st["contracts_expired"] >= 1
     row = conn.execute("SELECT club_id,salary,contract_years FROM players WHERE id=?", (pid,)).fetchone()
-    assert row["club_id"] is None and row["salary"] == 0
+    # контракт истёк: игрок покинул Сити (предсезонный рынок ИИ мог тут же подписать его в другой клуб)
+    assert row["club_id"] != city
     # новичок рынка создаётся и виден в свободных агентах
     row2 = s.spawn_market_prospect()
     assert row2["club_id"] is None and row2["contract_years"] == 0

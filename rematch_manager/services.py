@@ -95,7 +95,7 @@ class Service:
         return pick_lineup(self.player_views(club_id))
 
     # ---------- симуляция ----------
-    def _persist_match(self, season_id, fixture_id, result, mtype, stage, rnd, lineup_home, lineup_away, external=False):
+    def _persist_match(self, season_id, fixture_id, result, mtype, stage, rnd, lineup_home, lineup_away, external=False, sub_ids=frozenset(), auto_injuries: bool = True):
         cur = self.c.execute(
             "INSERT INTO matches(season_id,fixture_id,home_id,away_id,home_goals,away_goals,regular_home,regular_away,"
             "overtime,winner_id,match_type,stage,round,seed,external,played_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -105,7 +105,10 @@ class Service:
         mid = cur.lastrowid
         for lineup, cid in ((lineup_home, result.home_id), (lineup_away, result.away_id)):
             for p in lineup:
-                role = "keeper_start" if result.keeper_log and (result.keeper_log[0][1] == cid and result.keeper_log[0][2] == p.id) else "field"
+                if p.id in sub_ids:
+                    role = "sub"
+                else:
+                    role = "keeper_start" if result.keeper_log and (result.keeper_log[0][1] == cid and result.keeper_log[0][2] == p.id) else "field"
                 self.c.execute("INSERT INTO lineups(match_id,player_id,club_id,role) VALUES(?,?,?,?)", (mid, p.id, cid, role))
         for minute, cid, pid in result.keeper_log:
             self.c.execute("INSERT INTO lineups(match_id,player_id,club_id,role,keeper_minute) VALUES(?,?,?,?,?)",
@@ -119,6 +122,19 @@ class Service:
                            (mid, pid, club_id, st["goals"], st["assists"], st["saves"], st["conceded"], st["shots"]))
         if fixture_id is not None:
             self.c.execute("UPDATE fixtures SET match_id=? WHERE id=?", (mid, fixture_id))
+        # травмы: сначала «старые» уменьшаются на этот матч, затем авто-ролл для неуправляемых клубов
+        # (при историческом импорте auto_injuries=False — прошлое не переигрываем травмами задним числом)
+        if auto_injuries:
+            self._tick_injuries({result.home_id, result.away_id})
+        for _cid, _lin in ((result.home_id, lineup_home), (result.away_id, lineup_away)) if auto_injuries else ():
+            for _inj in self._auto_injury_roll(_cid, [q.id for q in _lin if q.id not in sub_ids],
+                                               seed=(result.seed or 0) ^ (_cid * 7919)):
+                _pn = self.c.execute("SELECT first_name,last_name FROM players WHERE id=?", (_inj["player_id"],)).fetchone()
+                _nm = f"{_pn['first_name']} {_pn['last_name']}".strip() if _pn else "?"
+                _dur = "долговременная травма (LTIR)" if _inj["ltir"] else f"пропустит {_inj['matches']} матч(ей)"
+                self.c.execute("INSERT INTO match_events(match_id,minute,type,team_id,player_id,description) VALUES(?,?,?,?,?,?)",
+                               (mid, 90.0, "injury", _cid, _inj["player_id"], f"Травма: {_nm} — {_dur}"))
+        self.c.commit()
         return mid
 
     def simulate_fixture(self, fixture_id: int, seed: int | None = None) -> int:
@@ -347,7 +363,10 @@ class Service:
                 self.c.commit()
         champ = None
         r = self.c.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final' AND winner_id IS NOT NULL", (season_id,)).fetchone()
-        if r: champ = r["winner_id"]
+        if r:
+            champ = r["winner_id"]
+            self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (season_id,))
+            self.c.commit()
         return {"created": created, "champion": champ, "lc_groups_created": lc_groups}
 
     def playoff_ties(self, season_id: int, stage: str | None = None):
@@ -442,6 +461,11 @@ class Service:
         if seller_id == buyer_id: raise ValueError("Игрок уже в этом клубе")
         price = self.player_price(player_id) if price is None else int(price)
         if price < 0: raise ValueError("Цена не может быть отрицательной")
+        _eff_ltir = bool(p.get("is_ltir") and p.get("contract_years"))
+        _eff_sal = p.get("salary") or self.expected_salary(p["position"], overall(p["position"], {a: p[a] for a in ATTRS}), buyer_id)
+        self._enforce_roster(buyer_id, add={"position": p["position"], "salary": _eff_sal, "is_ltir": _eff_ltir})
+        if seller_id:
+            self._enforce_roster(seller_id, remove=dict(p))
         budget = self.club_budget(buyer_id)
         if budget < price: raise ValueError(f"Не хватает бюджета: нужно ${price:,}, доступно ${budget:,}")
         self.c.execute("UPDATE clubs SET budget=budget-? WHERE id=?", (price, buyer_id))
@@ -461,7 +485,9 @@ class Service:
 
     def release_player(self, player_id: int, note: str = "Расторжение контракта"):
         p = self._player_row(player_id)
-        self.c.execute("UPDATE players SET club_id=NULL, contract_years=0, salary=0, on_loan=0, is_ltir=0, available=1 WHERE id=?", (player_id,))
+        if p["club_id"]:
+            self._enforce_roster(p["club_id"], remove=dict(p))
+        self.c.execute("UPDATE players SET club_id=NULL, contract_years=0, salary=0, on_loan=0, is_ltir=0, available=1, injury_matches=0, injury_text='' WHERE id=?", (player_id,))
         self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
                        (player_id, p["club_id"], None, None, note))
         self.c.commit()
@@ -485,6 +511,12 @@ class Service:
         r = self.c.execute("SELECT COALESCE(SUM(salary),0) s FROM players WHERE club_id=?", (club_id,)).fetchone()
         return int(r["s"] or 0)
 
+    def cap_payroll(self, club_id: int) -> int:
+        """Ведомость для потолка зарплат лиги: зарплата игроков долговременного списка (LTIR)
+        в потолок не учитывается (правило пользователя; сам игрок тоже вне лимита 8)."""
+        r = self.c.execute("SELECT COALESCE(SUM(salary),0) s FROM players WHERE club_id=? AND is_ltir=0", (club_id,)).fetchone()
+        return int(r["s"] or 0)
+
     def club_prestige(self, club_id: int) -> int:
         r = self.c.execute("SELECT prestige FROM clubs WHERE id=?", (club_id,)).fetchone()
         return int(r["prestige"]) if r and r["prestige"] else 50
@@ -501,6 +533,137 @@ class Service:
             n += 1
         return n
 
+    # ---------- правила лиг (из файлов заявок) и травмы ----------
+    # Файл «13 сезон составы»: ПРОВЕРКА: все клубы ≤ $2 550k; минимум 2 вратаря; максимум 8 игроков.
+    # LTIR — вне лимита 8 (файл ПЛР: «Молодой Кокос — LTIR, вне лимита 8»). Применяются к ЗПЛР и ПЛР.
+    SALARY_CAP_DEFAULT = 2_550_000
+    MAX_SQUAD_NONLTIR = 8
+    MIN_GK_NONLTIR = 2
+    _RULES_KINDS = ("zplr", "plr")
+
+    def _salary_cap(self) -> int:
+        """Потолок зарплатной ведомости (настраивается в служебной панели; 0 — без потолка)."""
+        r = self.c.execute("SELECT value FROM settings WHERE key='salary_cap'").fetchone()
+        try:
+            return int(r["value"]) if r else self.SALARY_CAP_DEFAULT
+        except (TypeError, ValueError):
+            return self.SALARY_CAP_DEFAULT
+
+    def _rules_apply(self, club_id: int) -> bool:
+        return self._club_league_kind(club_id) in self._RULES_KINDS
+
+    def squad_counts(self, club_id: int) -> dict:
+        rows = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=?", (club_id,))]
+        return {"total": len(rows),
+                "nonltir": sum(1 for r in rows if not r.get("is_ltir")),
+                "gk_nonltir": sum(1 for r in rows if not r.get("is_ltir") and r["position"] == "Вратарь"),
+                "gk_total": sum(1 for r in rows if r["position"] == "Вратарь"),
+                "ltir": sum(1 for r in rows if r.get("is_ltir")),
+                "avail": sum(1 for r in rows if r.get("available"))}
+
+    def check_roster(self, club_id: int, add: dict | None = None, remove: dict | None = None) -> list[str]:
+        """Нарушения правил лиги при добавлении/уходе игрока (add/remove — строки игроков)."""
+        if not self._rules_apply(club_id):
+            return []
+        cnt = self.squad_counts(club_id)
+        payroll = self.cap_payroll(club_id)
+        cnt_payroll0 = payroll
+        nonltir, gk = cnt["nonltir"], cnt["gk_total"]
+        if add:
+            if not add.get("is_ltir"):
+                nonltir += 1
+                payroll += int(add.get("salary", 0) or 0)
+            if add.get("position") == "Вратарь":
+                gk += 1
+        if remove:
+            if not remove.get("is_ltir"):
+                nonltir -= 1
+                payroll -= int(remove.get("salary", 0) or 0)
+            if remove.get("position") == "Вратарь":
+                gk -= 1
+        out = []
+        cap = self._salary_cap()
+        if cap and payroll > cap and payroll > cnt_payroll0:
+            out.append(f"потолок зарплат: ведомость ${payroll:,} > ${cap:,} (правило лиги из файла заявок)")
+        if nonltir > self.MAX_SQUAD_NONLTIR and nonltir > cnt["nonltir"]:
+            out.append(f"лимит состава: максимум {self.MAX_SQUAD_NONLTIR} игроков без LTIR (сейчас будет {nonltir})")
+        if gk < self.MIN_GK_NONLTIR and gk < cnt["gk_total"]:
+            out.append(f"минимум вратарей: нужно минимум {self.MIN_GK_NONLTIR} (будет {gk})")
+        return out
+
+    def _enforce_roster(self, club_id: int, add: dict | None = None, remove: dict | None = None):
+        bad = self.check_roster(club_id, add=add, remove=remove)
+        if bad:
+            raise ValueError("Нарушены правила лиги: " + "; ".join(bad) + ".")
+
+    # травмы: injury_matches = матчей пропуска (0 — здоров, -1 — долговременная LTIR вручную)
+    def injure_player(self, player_id: int, matches: int = 2, note: str = "", long_term: bool = False):
+        """Травмировать игрока: unavailable на N матчей; long_term/–1 — LTIR вне лимита 8 до лечения игроком/панелью."""
+        p = self._player_row(player_id)
+        ltir = bool(long_term or matches == -1 or p.get("is_ltir"))
+        m = -1 if (long_term and matches <= 0) or matches == -1 else max(1, int(matches))
+        if matches == -1:
+            ltir = True
+        txt = note or ("Долговременная травма (LTIR)" if ltir else "Травма")
+        self.c.execute("UPDATE players SET available=0, injury_matches=?, injury_text=?, is_ltir=? WHERE id=?",
+                       (m, txt, 1 if ltir else 0, player_id))
+        self.c.commit()
+        return {"player_id": player_id, "matches": m, "ltir": ltir, "text": txt}
+
+    def heal_player(self, player_id: int):
+        self.c.execute("UPDATE players SET available=1, injury_matches=0, injury_text='', is_ltir=0 WHERE id=?", (player_id,))
+        self.c.commit()
+
+    def injured_players(self, club_id: int | None = None) -> list[dict]:
+        q = ("SELECT p.*, c.name club_name FROM players p LEFT JOIN clubs c ON c.id=p.club_id "
+             "WHERE p.club_id IS NOT NULL AND (p.injury_matches!=0 OR p.is_ltir=1)")
+        args: tuple = ()
+        if club_id:
+            q += " AND p.club_id=?"; args = (club_id,)
+        out = []
+        for r in self.c.execute(q + " ORDER BY c.name, p.last_name", args):
+            d = dict(r); d["name"] = (d["first_name"] + " " + d["last_name"]).strip(); out.append(d)
+        return out
+
+    def _tick_injuries(self, club_ids) -> int:
+        """После матча клубов: конечные травмы уменьшаются на матч; выздоровевшие снова доступны."""
+        healed = 0
+        for cid in set(club_ids):
+            if not cid:
+                continue
+            for r in self.c.execute("SELECT id FROM players WHERE club_id=? AND injury_matches>0", (cid,)).fetchall():
+                pid = r["id"]
+                left = self.c.execute("SELECT injury_matches FROM players WHERE id=?", (pid,)).fetchone()[0] - 1
+                if left <= 0:
+                    self.c.execute("UPDATE players SET available=1, injury_matches=0, injury_text='', is_ltir=0 WHERE id=?", (pid,))
+                    healed += 1
+                else:
+                    self.c.execute("UPDATE players SET injury_matches=? WHERE id=?", (left, pid))
+        self.c.commit()
+        return healed
+
+    def _auto_injury_roll(self, club_id: int, lineup_ids, seed: int | None = None) -> list[dict]:
+        """Авто-травмы для НЕуправляемых клубов после симулированного матча (~20% на матч команды).
+        Управляемый клуб травм сам не получает — их настраивает пользователь (протокол/список травм)."""
+        if not club_id or club_id == self.controlled_club_id() or not lineup_ids:
+            return []
+        rng = random.Random(seed)
+        if rng.random() >= 0.20:
+            return []
+        avail = self.squad_counts(club_id)["avail"]
+        if avail - 1 < 3:  # нельзя оставить клуб без трио
+            return []
+        pid = rng.choice(list(lineup_ids))
+        sev = rng.random()
+        if sev < 0.60:
+            matches, ltir = rng.randint(1, 2), False
+        elif sev < 0.90:
+            matches, ltir = rng.randint(3, 5), False
+        else:
+            matches, ltir = -1, True  # долговременный список: не играет до конца сезона
+        return [self.injure_player(pid, matches=matches, long_term=ltir,
+                                   note="Долговременная травма (LTIR)" if ltir else "Травма (после матча)")]
+
     def expected_salary(self, position: str, ovr: float, club_id: int | None = None) -> int:
         """Ожидаемая зарплата нового контракта по рейтингу (шкала файлов заявок: ЗПЛР ~×1, ПЛР ~×0.35)."""
         kind = self._club_league_kind(club_id) if club_id else "zplr"
@@ -513,8 +676,16 @@ class Service:
         if salary is None:
             salary = p.get("salary") or self.expected_salary(
                 p["position"], overall(p["position"], {a: p[a] for a in ATTRS}), p["club_id"])
-        self.c.execute("UPDATE players SET contract_years=?, salary=?, on_loan=0, is_ltir=0, available=1 WHERE id=?",
-                       (max(1, int(years)), int(salary), player_id))
+        if p.get("club_id") and self._rules_apply(p["club_id"]):
+            _cap = self._salary_cap()
+            _inj0 = p.get("injury_matches") or 0
+            _old_counted = 0 if (p.get("is_ltir") and _inj0) else (p.get("salary") or 0)
+            _new_counted = 0 if _inj0 else int(salary)
+            if _cap and self.cap_payroll(p["club_id"]) - _old_counted + _new_counted > _cap:
+                raise ValueError(f"Новый контракт нарушает потолок зарплат лиги (${_cap:,})")
+        _inj = p.get("injury_matches") or 0
+        self.c.execute("UPDATE players SET contract_years=?, salary=?, on_loan=0, is_ltir=?, available=? WHERE id=?",
+                       (max(1, int(years)), int(salary), p.get("is_ltir", 0) if _inj else 0, 0 if _inj else 1, player_id))
         self.c.commit()
 
     def sign_free_agent(self, buyer_id: int, player_id: int, years: int = 2, salary: int | None = None,
@@ -527,13 +698,15 @@ class Service:
         if salary is None:
             salary = self.expected_salary(p["position"],
                                           overall(p["position"], {a: p[a] for a in ATTRS}), buyer_id)
+        self._enforce_roster(buyer_id, add={"position": p["position"], "salary": int(salary), "is_ltir": 0})
         bonus = int(self.player_price(player_id) * 0.10)
         budget = self.club_budget(buyer_id)
         if budget < bonus:
             raise ValueError(f"Не хватает бюджета на подписной бонус: нужно ${bonus:,}, доступно ${budget:,}")
         self.c.execute("UPDATE clubs SET budget=budget-? WHERE id=?", (bonus, buyer_id))
-        self.c.execute("UPDATE players SET club_id=?, contract_years=?, salary=?, on_loan=0, is_ltir=0, available=1 WHERE id=?",
-                       (buyer_id, max(1, int(years)), int(salary), player_id))
+        _inj = p.get("injury_matches") or 0
+        self.c.execute("UPDATE players SET club_id=?, contract_years=?, salary=?, on_loan=0, is_ltir=0, available=? WHERE id=?",
+                       (buyer_id, max(1, int(years)), int(salary), 0 if _inj else 1, player_id))
         self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at)"
                        " VALUES(?,NULL,?,NULL,?,datetime('now'))",
                        (player_id, buyer_id,
@@ -551,6 +724,8 @@ class Service:
         cash = int(cash_a_to_b or 0)
         if cash < 0:
             raise ValueError("Доплата не может быть отрицательной")
+        self._enforce_roster(club_a, add=dict(pb), remove=dict(pa))
+        self._enforce_roster(club_b, add=dict(pa), remove=dict(pb))
         if self.club_budget(club_a) < cash:
             raise ValueError(f"Не хватает бюджета на доплату: нужно ${cash:,}, доступно ${self.club_budget(club_a):,}")
         if cash:
@@ -567,6 +742,78 @@ class Service:
                        (player_b, club_b, club_a, None, f"Обмен: уходит в обмен на {pa['first_name']} {pa['last_name']}.{suffix}"))
         self.c.commit()
         return cash
+
+    # ---------- служебная панель «Вселенная»: прямые правки БЕЗ правил лиги (по запросу пользователя) ----------
+    def god_set_club(self, club_id: int, name=None, strength=None, prestige=None, budget=None, active=None, country=None):
+        sets, args = [], []
+        for col, val in (("name", name), ("strength", strength), ("prestige", prestige), ("budget", budget), ("active", active), ("country", country)):
+            if val is not None:
+                sets.append(f"{col}=?"); args.append(val)
+        if sets:
+            self.c.execute(f"UPDATE clubs SET {', '.join(sets)} WHERE id=?", (*args, club_id))
+            self.c.commit()
+
+    def god_delete_club(self, club_id: int):
+        self.c.execute("UPDATE clubs SET deleted_at=datetime('now'), active=0 WHERE id=?", (club_id,))
+        if self.controlled_club_id() == club_id:
+            self.set_controlled_club(None)
+        self.c.commit()
+
+    def god_restore_club(self, club_id: int):
+        self.c.execute("UPDATE clubs SET deleted_at=NULL, active=1 WHERE id=?", (club_id,))
+        self.c.commit()
+
+    def god_move_player(self, player_id: int, to_club_id: int | None, note: str = "Служебная панель: перевод игрока"):
+        p = self._player_row(player_id)
+        self.c.execute("UPDATE players SET club_id=? WHERE id=?", (to_club_id, player_id))
+        self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                       (player_id, p["club_id"], to_club_id, None, note))
+        self.c.commit()
+
+    _GOD_PLAYER_FIELDS = ("first_name", "last_name", "number", "position", "age", "salary", "contract_years",
+                          "on_loan", "is_ltir", "available", "injury_matches", "injury_text") + tuple(ATTRS)
+
+    def god_set_player(self, player_id: int, **fields):
+        sets, args = [], []
+        for k, v in fields.items():
+            if k in self._GOD_PLAYER_FIELDS and v is not None:
+                sets.append(f"{k}=?"); args.append(v)
+        if sets:
+            self.c.execute(f"UPDATE players SET {', '.join(sets)} WHERE id=?", (*args, player_id))
+            self.c.commit()
+
+    def god_heal_all(self, club_id: int | None = None) -> int:
+        if club_id:
+            n = self.c.execute("SELECT COUNT(*) n FROM players WHERE club_id=? AND (injury_matches!=0 OR is_ltir=1)", (club_id,)).fetchone()["n"]
+            self.c.execute("UPDATE players SET available=1, injury_matches=0, injury_text='', is_ltir=0 WHERE club_id=? AND (injury_matches!=0 OR is_ltir=1)", (club_id,))
+        else:
+            n = self.c.execute("SELECT COUNT(*) n FROM players WHERE injury_matches!=0 OR is_ltir=1").fetchone()["n"]
+            self.c.execute("UPDATE players SET available=1, injury_matches=0, injury_text='', is_ltir=0 WHERE injury_matches!=0 OR is_ltir=1")
+        self.c.commit()
+        return int(n or 0)
+
+    def god_set_salary_cap(self, amount: int):
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('salary_cap',?)", (str(int(amount)),))
+        self.c.commit()
+
+    def god_recompute_budgets(self) -> int:
+        n = self._recompute_budgets()
+        self.c.commit()
+        return n
+
+    def god_reset_season_results(self, season_id: int) -> dict:
+        """Служебный сброс сыгранных результатов сезона (матчи/плей-офф), календарь сохраняется."""
+        mids = [r[0] for r in self.c.execute("SELECT id FROM matches WHERE season_id=?", (season_id,))]
+        for t in ("player_match_stats", "lineups", "match_events"):
+            for mid in mids:
+                self.c.execute(f"DELETE FROM {t} WHERE match_id=?", (mid,))
+        self.c.execute("DELETE FROM tie_matches WHERE tie_id IN (SELECT id FROM playoff_ties WHERE season_id=?)", (season_id,))
+        self.c.execute("DELETE FROM matches WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM playoff_ties WHERE season_id=?", (season_id,))
+        self.c.execute("UPDATE fixtures SET match_id=NULL WHERE season_id=?", (season_id,))
+        self.c.execute("UPDATE seasons SET status='active' WHERE id=?", (season_id,))
+        self.c.commit()
+        return {"matches_removed": len(mids)}
 
     def free_agents(self) -> list[dict]:
         """Свободные агенты (club_id IS NULL) — отдельная витрина подписания."""
@@ -667,12 +914,30 @@ class Service:
                                      "Каждый пропущенный мяч записывается игроку, который был в воротах в этот момент.")
                 if any(int(v.get("saves", 0)) < 0 or int(v.get("conceded", 0)) < 0 for v in _ps.values()):
                     raise ValueError("Сейвы и пропущенные не могут быть отрицательными")
+        # замены из-за травм: игрок со статусом sub_for выходит вместо травмированного и НЕ входит в трио,
+        # он может забивать/спасать в этом же матче — иначе в протоколе было бы больше 3 человек (проверка пройдена ниже)
+        _subs_by_side = {}
+        for _side, _ps in (("хозяев", home_player_stats), ("гостей", away_player_stats)):
+            _subs = {pid: int(v["sub_for"]) for pid, v in _ps.items() if v.get("sub_for")}
+            _inj = {pid for pid, v in _ps.items() if int(v.get("injured_matches", 0) or 0) > 0}
+            for _pid, _for in _subs.items():
+                if _pid == _for:
+                    raise ValueError(f"У {_side}: игрок не может выйти на замену вместо самого себя")
+                if _for not in _inj:
+                    raise ValueError(f"У {_side}: замена вместо игрока {_for} — он не отмечен травмированным в этом матче")
+                if _for in _subs:
+                    raise ValueError(f"У {_side}: травмированный игрок не может быть одновременно заменяющим")
+            if len(set(_subs.values())) != len(_subs.values()):
+                raise ValueError(f"У {_side}: одного травмированного может заменить только один игрок")
+            _subs_by_side[_side] = _subs
         # на поле — ровно трио: вратарь + авторы голов/передач/сейвов/пропущенных не могут быть больше трёх человек,
         # иначе четвёртый молча терял бы свои голы/пасы в статистике
         for _side, _assign, _keeper, _ps in (("хозяев", home_assign, home_keeper_id, home_player_stats),
                                              ("гостей", away_assign, away_keeper_id, away_player_stats)):
-            _trio = {pid for pid, (_g, _a) in _assign.items() if _g or _a}
-            _trio |= {pid for pid, v in _ps.items() if v.get("saves") or v.get("conceded")}
+            _subids = set(_subs_by_side.get(_side, {}))
+            _trio = {pid for pid, (_g, _a) in _assign.items() if _g or _a} - _subids
+            _trio |= {pid for pid, v in _ps.items()
+                      if (v.get("saves") or v.get("conceded") or v.get("injured_matches")) and pid not in _subids}
             if _keeper:
                 _trio.add(_keeper)
             if len(_trio) > 3:
@@ -685,17 +950,19 @@ class Service:
             reg_h, reg_a = home_goals, away_goals
         def build_lineup(club_id, assign, keeper_id, pstats=None):
             views = {p.id: p for p in self.player_views(club_id)}
+            _subs = {pid: int(v["sub_for"]) for pid, v in (pstats or {}).items() if v.get("sub_for")}
             chosen = []
-            if keeper_id and keeper_id in views: chosen.append(views[keeper_id])
+            if keeper_id and keeper_id in views and keeper_id not in _subs: chosen.append(views[keeper_id])
             for pid in assign:
-                if pid in views and views[pid] not in chosen: chosen.append(views[pid])
+                if pid in views and pid not in _subs and views[pid] not in chosen: chosen.append(views[pid])
             for pid in (pstats or {}):
-                if pid in views and views[pid] not in chosen: chosen.append(views[pid])
+                if pid in views and pid not in _subs and views[pid] not in chosen: chosen.append(views[pid])
             for p in self.auto_lineup(club_id):
                 if len(chosen) >= 3: break
                 if p not in chosen: chosen.append(p)
             if len(chosen) < 3: raise ValueError("В клубе недостаточно доступных игроков для матча (нужно минимум 3)")
-            return chosen[:3]
+            subs = [views[pid] for pid in _subs if pid in views]
+            return chosen[:3] + subs
         lh = build_lineup(f["home_id"], home_assign, home_keeper_id, home_player_stats)
         la = build_lineup(f["away_id"], away_assign, away_keeper_id, away_player_stats)
         res = MatchResult(f["home_id"], f["away_id"], home_goals, away_goals, reg_h, reg_a, bool(overtime), winner_id, seed=None)
@@ -731,8 +998,28 @@ class Service:
         if overtime:
             res.events.append({"minute": 4.0, "type": "overtime", "team_id": None, "player_id": None,
                                  "player2_id": None, "text": "Основное время — ничья. Овертайм до золотого гола (ручной ввод)."})
+        for _cid, _ps in ((f["home_id"], home_player_stats), (f["away_id"], away_player_stats)):
+            for _pid, _v in _ps.items():
+                _im = int(_v.get("injured_matches", 0) or 0)
+                if _im > 0:
+                    _dur = "долговременная травма (LTIR)" if _im >= 30 else f"пропустит {_im} матч(ей)"
+                    res.events.append({"minute": 45.0, "type": "injury", "team_id": _cid, "player_id": _pid,
+                                       "player2_id": None, "text": f"Травма: {names.get(_pid, '?')} покинул поле ({_dur}, ручной ввод)"})
+                if _v.get("sub_for"):
+                    res.events.append({"minute": 45.0, "type": "sub", "team_id": _cid, "player_id": _pid,
+                                       "player2_id": int(_v["sub_for"]),
+                                       "text": f"Замена: {names.get(_pid, '?')} вышел вместо {names.get(int(_v['sub_for']), '?')} (травма)"})
         res.events.sort(key=lambda e: e["minute"])
-        mid = self._persist_match(f["season_id"], fixture_id, res, "league", "regular", f["round"], lh, la)
+        _all_subs = frozenset(pid for _sd in _subs_by_side.values() for pid in _sd)
+        mid = self._persist_match(f["season_id"], fixture_id, res, "league", "regular", f["round"], lh, la, sub_ids=_all_subs)
+        for _ps in (home_player_stats, away_player_stats):
+            for _pid, _v in _ps.items():
+                _im = int(_v.get("injured_matches", 0) or 0)
+                if _im > 0:
+                    if _im >= 30:
+                        self.injure_player(_pid, matches=-1, note="Долговременная травма (LTIR, по протоколу)")
+                    else:
+                        self.injure_player(_pid, matches=_im, note="Травма (по протоколу матча)")
         self.c.commit()
         return mid
 
@@ -764,7 +1051,7 @@ class Service:
                 res.events.append({"minute": minute, "type": "goal", "team_id": cid, "player_id": pid,
                                      "player2_id": None, "text": f"{minute:.0f}' ГОЛ (исторический импорт): {names.get(pid,'?')}"})
                 minute += 15.0
-        return self._persist_match(season_id, None, res, "league" if stage == "regular" else "playoff", stage, rnd, lineups_h, lineups_a, external=True)
+        return self._persist_match(season_id, None, res, "league" if stage == "regular" else "playoff", stage, rnd, lineups_h, lineups_a, external=True, auto_injuries=False)
 
 
     def _fix_season_numbers_12_13(self) -> bool:
@@ -1093,6 +1380,18 @@ class Service:
             if pid is None and full.replace(" №11", "").strip().lower() == "ugly":
                 r = self.c.execute("SELECT id FROM players WHERE last_name='Ugly'").fetchone()
                 pid = r["id"] if r else None
+            if pid is None:
+                # игрок мог сменить клуб по заявке сезона 13 (напр., Роуэн: Сити в сезоне 12 -> Реал в сезоне 13) —
+                # офсет прикрепляем тёзке по полному имени в той же лиге
+                _f2, _l2 = self._split_full_name(full)
+                if _l2:
+                    _lg = {r["id"]: r["league_id"] for r in self.c.execute(
+                        "SELECT c.id, d.league_id FROM clubs c LEFT JOIN divisions d ON d.id=c.division_id")}
+                    _rows = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE last_name=?", (_l2,))
+                             if (r["first_name"] + " " + r["last_name"]).strip().lower() == full.strip().lower()
+                             and (r["club_id"] is None or _lg.get(r["club_id"]) == league["id"])]
+                    if _rows:
+                        pid = _rows[0]["id"]
             if pid is None: return
             self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots)"
                            " VALUES(?,?,?,?,?,?,?,0)", (sid, pid, matches, goals, assists, saves, conceded))
@@ -1336,13 +1635,13 @@ class Service:
                            [int(round(new[a])) for a in ATTRS] + [pid])
         self.c.commit()
 
-    def generate_prospect(self, rng: random.Random, nationality: str | None = None) -> dict:
+    def generate_prospect(self, rng: random.Random, nationality: str | None = None, position: str | None = None) -> dict:
         """Новый игрок на рынок: национальность и позиция случайны, высокий рейтинг — очень редко."""
         from .seed import NAMES, EXTRA_NAMES, _attrs
         pools = {k: v for k, v in {**NAMES, **EXTRA_NAMES}.items() if "/" not in k}
         nat = nationality if nationality in pools else rng.choice(sorted(pools))
         firsts, lasts = pools[nat]
-        pos = rng.choices(["Вратарь", "Защитник", "Полузащитник", "Нападающий"], weights=[12, 30, 33, 25])[0]
+        pos = position or rng.choices(["Вратарь", "Защитник", "Полузащитник", "Нападающий"], weights=[12, 30, 33, 25])[0]
         roll = rng.random()
         target = rng.randint(55, 74) if roll < 0.72 else rng.randint(75, 84) if roll < 0.97 else rng.randint(85, 92)
         return {"first_name": rng.choice(firsts), "last_name": rng.choice(lasts), "position": pos,
@@ -1373,9 +1672,9 @@ class Service:
         self.c.commit()
 
     def ai_manager_tick(self, seed: int | None = None) -> list[str]:
-        """ИИ-клубы сами руководят собой: добор вратаря/малых составов свободными агентами и новичками,
-        продажа лишних ветеранов, трансферы между ИИ-клубами, выход новых игроков на рынок.
-        Управляемый пользователем клуб ИИ не трогает никогда."""
+        """ИИ-клубы сами руководят собой В РАМКАХ правил лиги (потолок зарплат, макс. 8 без LTIR,
+        минимум 2 вратаря): добор до 8 и до 2 вратарей свободными агентами/новичками, продажа
+        только с заменой продавцу, выход новых игроков на рынок. Управляемый клуб ИИ не трогает."""
         import json as _json
         if not self.ai_enabled():
             return []
@@ -1384,8 +1683,6 @@ class Service:
         clubs = [dict(r) for r in self.c.execute("SELECT * FROM clubs WHERE deleted_at IS NULL ORDER BY id")]
         names = {c["id"]: c["name"] for c in clubs}
         log: list[str] = []
-        def squad(cid):
-            return [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=? ORDER BY id", (cid,))]
         def try_sign(cid, want_pos=None):
             agents = [dict(r) for r in self.c.execute(
                 "SELECT * FROM players WHERE club_id IS NULL AND available=1 ORDER BY id")]
@@ -1402,59 +1699,96 @@ class Service:
                            f"({cand['position']}, рейтинг {self._overall_of(cand)}; подписной бонус ${bonus:,}).")
                 return True
             return False
-        for club in clubs:
-            cid = club["id"]
-            if cid == ctrl or not club.get("active", 1): continue
-            sq = squad(cid)
-            # вратарь и минимальный состав
+        def refill(cid):
+            """Довести клуб до лимита 8 (без LTIR) и минимум 2 вратарей; полон потолок — дешевле/пропустить."""
             guard = 0
-            while (not any(p["position"] == "Вратарь" for p in sq) or len(sq) < 5) and guard < 3:
+            while guard < 5:
                 guard += 1
-                want = "Вратарь" if not any(p["position"] == "Вратарь" for p in sq) else None
+                cnt = self.squad_counts(cid)
+                need_gk = cnt["gk_total"] < self.MIN_GK_NONLTIR
+                if cnt["nonltir"] >= self.MAX_SQUAD_NONLTIR and not need_gk:
+                    return
+                if cnt["nonltir"] >= self.MAX_SQUAD_NONLTIR and need_gk:
+                    # состав полон, но вратарей мало: отпускаем слабейшего полевого и берём вратаря
+                    sq = [dict(r) for r in self.c.execute(
+                        "SELECT * FROM players WHERE club_id=? AND is_ltir=0 AND position!='Вратарь'", (cid,))]
+                    if not sq:
+                        return
+                    weak = min(sq, key=lambda q: (1 if "после долговременного" in (q.get("injury_text") or "") else 0, self._overall_of(q)))
+                    try:
+                        self.release_player(weak["id"], note="ИИ: освобождено место под вратаря (лимит 8)")
+                    except ValueError:
+                        return
+                    log.append(f"{names[cid]} расторг контракт с {weak['first_name']} {weak['last_name']} (лимит 8, нужен вратарь).")
+                    cnt = self.squad_counts(cid)
+                want = "Вратарь" if need_gk else None
                 if try_sign(cid, want):
-                    sq = squad(cid); continue
-                data = self.generate_prospect(rng, nationality=club.get("country") or None)
-                pid = self._insert_prospect(data, cid)
+                    continue
+                _club = self.c.execute("SELECT country FROM clubs WHERE id=?", (cid,)).fetchone()
+                data = self.generate_prospect(rng, nationality=_club["country"] if _club else None)
+                if want_pos_needed(want, data):
+                    data = self.generate_prospect(rng, nationality=_club["country"] if _club else None, position=want)
                 _ov = overall(data["position"], data["attrs"])
-                self.c.execute("UPDATE players SET salary=?, contract_years=2 WHERE id=?",
-                               (self.expected_salary(data["position"], _ov, cid), pid))
+                _sal = self.expected_salary(data["position"], _ov, cid)
+                if self._rules_apply(cid):
+                    _cap = self._salary_cap()
+                    if _cap and self.club_payroll(cid) + _sal > _cap:
+                        _sal = _cap - self.club_payroll(cid)
+                        if _sal < 30000:
+                            return
+                pid = self._insert_prospect(data, cid)
+                self.c.execute("UPDATE players SET salary=?, contract_years=2 WHERE id=?", (_sal, pid))
                 self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,note,created_at) VALUES(?,?,?,?,datetime('now'))",
                                (pid, None, cid, "ИИ: подписал новичка с рынка",))
                 self.c.commit()
                 log.append(f"{names[cid]} подписал новичка {data['first_name']} {data['last_name']} "
-                           f"({data['nationality']}, {data['position']}, рейтинг {overall(data['position'], data['attrs'])}).")
-                sq = squad(cid)
-            # перебор состава: отпустить слабейшего
-            while len(sq) > 8:
-                cand = sorted(sq, key=lambda p: (0 if (p["age"] or 24) >= 30 else 1, self._overall_of(p)))[0]
-                self.release_player(cand["id"], note="ИИ: расторжение контракта (лишний игрок)")
-                log.append(f"{names[cid]} расторг контракт с {cand['first_name']} {cand['last_name']} — игрок вышел на рынок.")
-                sq = squad(cid)
-            # ветеран с падающим рейтингом уходит сам
-            for p in list(sq):
-                if (p["age"] or 24) >= 35 and self._overall_of(p) < 62 and rng.random() < 0.5:
-                    self.release_player(p["id"], note="ИИ: ветеран завершил карьеру в клубе")
-                    log.append(f"{names[cid]}: {p['first_name']} {p['last_name']} ({p['age']} лет) покинул клуб.")
-                    sq = squad(cid)
-            # трансфер из другого ИИ-клуба
-            if sq and rng.random() < 0.22:
+                           f"({data['nationality']}, {data['position']}, рейтинг {_ov}).")
+        def want_pos_needed(want, data):
+            return bool(want and data["position"] != want)
+        for club in clubs:
+            cid = club["id"]
+            if cid == ctrl or not club.get("active", 1): continue
+            refill(cid)
+            # перебор состава: отпустить слабейшего, не уронив вратарей ниже минимума
+            while self.squad_counts(cid)["nonltir"] > self.MAX_SQUAD_NONLTIR:
+                cnt = self.squad_counts(cid)
+                sq = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=? AND is_ltir=0", (cid,))]
+                cand = [q for q in sq if q["position"] != "Вратарь" or cnt["gk_total"] > self.MIN_GK_NONLTIR]
+                if not cand:
+                    break
+                weak = min(cand, key=lambda q: (1 if "после долговременного" in (q.get("injury_text") or "") else 0, self._overall_of(q)))
+                try:
+                    self.release_player(weak["id"], note="ИИ: расторжение контракта (лишний игрок)")
+                except ValueError:
+                    break
+                log.append(f"{names[cid]} расторг контракт с {weak['first_name']} {weak['last_name']} — игрок вышел на рынок.")
+            # трансфер из другого ИИ-клуба: продавец обязан остаться в правилах и сразу добирает замену
+            if rng.random() < 0.22:
                 others = [c for c in clubs if c["id"] not in (cid, ctrl)]
                 if others:
                     seller = rng.choice(others)
-                    ssq = squad(seller["id"])
-                    if len(ssq) >= 6:
-                        weak_ov = min(self._overall_of(p) for p in sq)
-                        cands = sorted(ssq, key=lambda p: -self._overall_of(p))
+                    scnt = self.squad_counts(seller["id"])
+                    if scnt["nonltir"] >= self.MAX_SQUAD_NONLTIR:
+                        weak_ov = None
+                        mine = self.squad_counts(cid)
+                        ssq = [dict(r) for r in self.c.execute(
+                            "SELECT * FROM players WHERE club_id=? AND is_ltir=0 ORDER BY id", (seller["id"],))]
+                        mine_sq = self.c.execute("SELECT * FROM players WHERE club_id=?", (cid,)).fetchall()
+                        weak_ov = min((self._overall_of(dict(q)) for q in mine_sq), default=0)
+                        cands = sorted(ssq, key=lambda q: -self._overall_of(q))
                         for cand in cands[:3]:
+                            if cand["position"] == "Вратарь" and scnt["gk_total"] <= self.MIN_GK_NONLTIR:
+                                continue
                             price = self.player_price(cand["id"])
                             if self._overall_of(cand) >= weak_ov + 5 and self.club_budget(cid) >= price:
                                 try:
                                     self.buy_player(cid, cand["id"], price=price,
                                                     note=f"ИИ-трансфер: {names[seller['id']]} -> {names[cid]}")
-                                    log.append(f"Трансфер: {cand['first_name']} {cand['last_name']} перешёл из "
-                                               f"«{names[seller['id']]}» в «{names[cid]}» за ${price:,}.")
                                 except ValueError:
-                                    pass
+                                    continue
+                                log.append(f"Трансфер: {cand['first_name']} {cand['last_name']} перешёл из "
+                                           f"«{names[seller['id']]}» в «{names[cid]}» за ${price:,}.")
+                                refill(seller["id"])  # продавец добирает замену в рамках лимита
                                 break
             # новый игрок на рынке (по ходу сезона пул свободных агентов поддерживается)
             _free_now = self.c.execute("SELECT COUNT(*) n FROM players WHERE club_id IS NULL").fetchone()["n"]
@@ -1473,7 +1807,8 @@ class Service:
         выравнивается по средней силе состава."""
         rng = random.Random(seed) if seed is not None else random.Random()
         stats = {"aged": 0, "grown": 0, "declined": 0, "retired": 0, "new_agents": 0,
-                 "contracts_expired": 0, "loans_returned": 0}
+                 "contracts_expired": 0, "loans_returned": 0, "injuries_healed": 0, "ltir_to_injured": 0,
+                 "roster_trimmed": 0}
         for p in [dict(r) for r in self.c.execute("SELECT * FROM players")]:
             age = (p["age"] or 24) + 1
             if age <= 23:
@@ -1491,6 +1826,17 @@ class Service:
             club_id = None if retired else p["club_id"]
             avail = 0 if retired else p["available"]
             if retired: stats["retired"] += 1
+            # конечные травмы в межсезонье заживают; долговременная LTIR (-1) переходит в список травмированных (6 матчей)
+            _injm = p.get("injury_matches") or 0
+            _inj_txt = p.get("injury_text") or ""
+            _islt = p.get("is_ltir") or 0
+            if _injm > 0 and club_id is not None and not retired:
+                _injm, _inj_txt, _islt, avail = 0, "", 0, 1
+                stats["injuries_healed"] += 1
+            elif _injm == -1 and club_id is not None and not retired:
+                # конец сезона: игрок из долговременного списка переходит в обычный список травмированных
+                _injm, _inj_txt, _islt, avail = 6, "Травма (после долговременного списка)", 0, 0
+                stats["ltir_to_injured"] += 1
             # контракты: срок уменьшается на сезон; истёкший (было 1) и аренда — свободный агент.
             # contract_years=0 без аренды — старая запись без срока (сид) — не трогаем.
             _years = p.get("contract_years") or 0
@@ -1508,9 +1854,9 @@ class Service:
                                (p["id"], p["club_id"], None, "Контракт истёк — игрок вышел на рынок"))
             elif _years > 1:
                 _years -= 1
-            self.c.execute("UPDATE players SET age=?, club_id=?, available=?, contract_years=?, salary=?, on_loan=?, " +
+            self.c.execute("UPDATE players SET age=?, club_id=?, available=?, contract_years=?, salary=?, on_loan=?, is_ltir=?, injury_matches=?, injury_text=?, " +
                            ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
-                           [age, club_id, avail, _years, _salary, _loan] + [max(1, min(99, p[a] + deltas[a])) for a in ATTRS] + [p["id"]])
+                           [age, club_id, avail, _years, _salary, _loan, _islt, _injm, _inj_txt] + [max(1, min(99, p[a] + deltas[a])) for a in ATTRS] + [p["id"]])
             stats["aged"] += 1
         for _ in range(rng.randint(3, 7)):
             self.spawn_market_prospect(rng)
@@ -1521,6 +1867,41 @@ class Service:
             if ovs:
                 new_strength = int(round(0.7 * c["strength"] + 0.3 * (sum(ovs) / len(ovs))))
                 self.c.execute("UPDATE clubs SET strength=? WHERE id=?", (max(50, min(99, new_strength)), c["id"]))
+        # после возвратов из LTIR составы ИИ-клубов могут превысить лимит 8/потолок:
+        # аккуратно отпускаем лишних (сначала травмированных) — у управляемого клуба не трогаем
+        _ctrl = self.controlled_club_id()
+        for c in [dict(r) for r in self.c.execute("SELECT * FROM clubs WHERE deleted_at IS NULL")]:
+            if c["id"] == _ctrl or not self._rules_apply(c["id"]):
+                continue
+            _guard = 0
+            while _guard < 15:
+                _guard += 1
+                _cnt = self.squad_counts(c["id"])
+                _cap = self._salary_cap()
+                _over_cap = bool(_cap and self.cap_payroll(c["id"]) > _cap)
+                if _cnt["nonltir"] <= self.MAX_SQUAD_NONLTIR and not _over_cap:
+                    break
+                _rows = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=?", (c["id"],))]
+                _cand = [r for r in _rows if r["position"] != "Вратарь" or _cnt["gk_total"] > self.MIN_GK_NONLTIR]
+                if not _cand:
+                    break
+                # приоритет подрезки: обычные травмированные -> вернувшиеся из LTIR -> здоровые
+                _conv_txt = "после долговременного"
+                _t1 = [r for r in _cand if (r.get("injury_matches") or 0) != 0 and _conv_txt not in (r.get("injury_text") or "")]
+                _t2 = [r for r in _cand if (r.get("injury_matches") or 0) != 0 and _conv_txt in (r.get("injury_text") or "")]
+                _healthy = [r for r in _cand if (r.get("injury_matches") or 0) == 0]
+                _pool = _t1 or _healthy or _t2 or _cand
+                _victim = max(_pool, key=lambda q: q.get("salary") or 0) if _over_cap else min(_pool, key=lambda q: self._overall_of(q))
+                try:
+                    self.release_player(_victim["id"], note="Межсезонье: лимит 8/потолок зарплат — игрок вышел на рынок")
+                except ValueError:
+                    break
+                stats["roster_trimmed"] += 1
+        # предсезонная активность ИИ: добор до 8 и до 2 вратарей после истечений/пенсий (управляемый клуб не трогает)
+        try:
+            self.ai_manager_tick(seed=seed)
+        except Exception:
+            pass
         # бюджеты нового сезона — от обновлённых ведомостей и престижа
         try:
             self._recompute_budgets()
@@ -1884,12 +2265,14 @@ class Service:
             return self.c.execute(
                 "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
                 "shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina,"
-                "contract_years,salary,on_loan,is_ltir,available)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "contract_years,salary,on_loan,is_ltir,available,injury_matches,injury_text)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rec["_first"], rec["last_name"], num, rec["position"], rec["age"], cid,
                  *[attrs[a] for a in ATTRS], rec.get("contract_years", 0), rec.get("salary", 0),
                  rec.get("on_loan", 0), rec.get("is_ltir", 0),
-                 0 if rec.get("is_ltir") else 1)).lastrowid
+                 0 if rec.get("is_ltir") else 1,
+                 -1 if rec.get("is_ltir") else 0,
+                 "Долговременная травма (LTIR)" if rec.get("is_ltir") else "")).lastrowid
         def _exact_rows(name):
             first, last = self._split_full_name(name)
             return [dict(r) for r in self.c.execute("SELECT * FROM players WHERE last_name=?", (last,)).fetchall()
@@ -1944,10 +2327,12 @@ class Service:
                 # однофамилец из нескольких клубов файла без игрока в этом клубе — создаём отдельного
                 if pid:
                     self.c.execute("UPDATE players SET position=?, age=?, available=?, contract_years=?, salary=?,"
-                                   " on_loan=?, is_ltir=? WHERE id=?",
+                                   " on_loan=?, is_ltir=?, injury_matches=?, injury_text=? WHERE id=?",
                                    (rec["position"], rec["age"], 0 if rec.get("is_ltir") else 1,
                                     rec.get("contract_years", 0), rec.get("salary", 0),
-                                    rec.get("on_loan", 0), rec.get("is_ltir", 0), pid))
+                                    rec.get("on_loan", 0), rec.get("is_ltir", 0),
+                                    -1 if rec.get("is_ltir") else 0,
+                                    "Долговременная травма (LTIR)" if rec.get("is_ltir") else "", pid))
                     matched += 1
                     if moved_from:
                         moved += 1
@@ -2005,6 +2390,26 @@ class Service:
                     continue
                 self.c.execute("DELETE FROM players WHERE id=?", (pid,))
                 removed += 1
+        # лимит лиги: максимум 8 без LTIR — лишние вне файловой заявки уходят на рынок (не удаляются)
+        trimmed = 0
+        for cid in file_club_ids:
+            while True:
+                rows_now = [dict(r) for r in self.c.execute(
+                    "SELECT * FROM players WHERE club_id=? AND is_ltir=0", (cid,))]
+                if len(rows_now) <= self.MAX_SQUAD_NONLTIR:
+                    break
+                cand_now = [r for r in rows_now if r["id"] not in ensured]
+                if not cand_now:
+                    break
+                cand_now.sort(key=lambda r: self._overall_of(r))
+                victim = cand_now[0]
+                self.c.execute("UPDATE players SET club_id=NULL, contract_years=0, salary=0, on_loan=0,"
+                               " is_ltir=0, available=1, injury_matches=0, injury_text='' WHERE id=?", (victim["id"],))
+                self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note)"
+                               " VALUES(?,?,NULL,?,?)",
+                               (victim["id"], cid, s13_id,
+                                "Лимит 8 игроков: игрок вне заявки из файла — свободный агент"))
+                trimmed += 1
         deactivated = []
         if kind == "plr":
             file_lowers = {k.lower() for k in parsed["clubs"]}
@@ -2021,23 +2426,23 @@ class Service:
             self._warn(source_name, None, f"Бюджеты по контрактам не пересчитаны: {e}")
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (flag, "1"))
         self._warn(source_name, None,
-                   f"Заявки сезона 13 применены ({'ЗПЛР' if kind == 'zplr' else 'ПЛР'}, сверка v2): клубов {len(file_club_ids)}, "
+                   f"Заявки сезона 13 применены ({'ЗПЛР' if kind == 'zplr' else 'ПЛР'}, сверка v3): клубов {len(file_club_ids)}, "
                    f"игроков по файлу {matched + created} (создано {created}, переехало по файлу {moved}), "
                    f"свободных агентов: выпущено на рынок {free_released}, создано {free_created}, "
-                   f"контракты внесены по файлу, удалено выдуманных без истории {removed}"
+                   f"контракты внесены по файлу, удалено выдуманных без истории {removed}, сверх лимита 8 на рынок {trimmed}"
                    + (f", в запас (active=0): {', '.join(deactivated)}" if deactivated else "") + ".")
         self.c.commit()
         return {"clubs": len(file_club_ids), "matched": matched, "created": created,
-                "moved": moved, "removed": removed, "deactivated": deactivated,
+                "moved": moved, "removed": removed, "trimmed": trimmed, "deactivated": deactivated,
                 "free_released": free_released, "free_created": free_created}
 
     def _apply_zplr_s13_squads(self):
         return self._apply_s13_squads(self._bundled_squad_text("zplr"), "zplr", "ovr_age",
-                                       "zplr_s13_squads_v2", "13 сезон составы.txt")
+                                       "zplr_s13_squads_v3", "13 сезон составы.txt")
 
     def _apply_plr_s13_squads(self):
         return self._apply_s13_squads(self._bundled_squad_text("plr"), "plr", "age_ovr",
-                                       "plr_s13_squads_v2", "13 сезон составы ПЛР.txt")
+                                       "plr_s13_squads_v3", "13 сезон составы ПЛР.txt")
 
     def _league_by_kind(self, kind: str):
         return self.c.execute("SELECT * FROM leagues WHERE kind=? ORDER BY id LIMIT 1", (kind,)).fetchone()

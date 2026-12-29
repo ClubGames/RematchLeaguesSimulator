@@ -11,11 +11,13 @@ from .theme import QSS
 from .pages_main import DashboardPage, LeaguesPage, SettingsPage, HistoryPage
 from .pages_clubs import ClubsPage, SquadsPage
 from .pages_season import CalendarPage, MatchSimPage, SeasonSimPage, TablesPage, PlayoffsPage, StatsPage
+from .pages_universe import UniversePage
 
 NAV = [("Главная", DashboardPage), ("Лиги", LeaguesPage), ("Клубы", ClubsPage),
        ("Составы", SquadsPage), ("Календарь", CalendarPage), ("Симуляция матча", MatchSimPage),
        ("Симуляция сезона", SeasonSimPage), ("Турнирные таблицы", TablesPage),
        ("Плей-офф", PlayoffsPage), ("Статистика", StatsPage), ("История", HistoryPage),
+       ("Вселенная", UniversePage),
        ("Настройки", SettingsPage)]
 
 class Context:

@@ -93,6 +93,19 @@ class SquadsPage(QWidget):
         self.table = table_widget(["Игрок", "№", "Позиция", "Рейтинг", "Контракт", "Зарплата $", "Доступен"])
         self.table.itemSelectionChanged.connect(self._fill)
         c, l = card("Игроки клуба"); l.addWidget(self.table); lay.addWidget(c, 1)
+        # травмированные выбранного клуба: для управляемого клуба ведёт пользователь, для остальных — авто
+        c1b, l1b = card("Травмированные клуба")
+        self.inj_table = table_widget(["Игрок", "Позиция", "Статус", "Осталось матчей", "Причина"])
+        self.inj_table.setMinimumHeight(84)
+        l1b.addWidget(self.inj_table)
+        irow = QHBoxLayout()
+        b_heal = QPushButton("Вылечить выбранного"); b_heal.clicked.connect(self._heal_injured)
+        b_ltir = QPushButton("В долговременный список (LTIR)"); b_ltir.clicked.connect(self._to_ltir)
+        b_back = QPushButton("Из LTIR — в травмированные (6 матчей)"); b_back.clicked.connect(self._ltir_to_injured)
+        irow.addWidget(b_heal); irow.addWidget(b_ltir); irow.addWidget(b_back); irow.addStretch()
+        l1b.addLayout(irow)
+        l1b.addWidget(muted("Долговременный список (LTIR): игрок не играет до конца сезона, его зарплата не учитывается в потолке зарплат, сам он вне лимита 8. В межсезонье LTIR автоматически переходит в обычные травмированные."))
+        lay.addWidget(c1b)
         # редактор игрока
         c2, l2 = card("Редактор игрока (характеристики 1–100)")
         r1 = QHBoxLayout()
@@ -175,7 +188,13 @@ class SquadsPage(QWidget):
         self._players = self.ctx.svc.club_players(cid)
         fill_table(self.table, [[p["name"], p["number"] or "—", p["position"], p["overall"],
                                  (f"{p.get('contract_years') or 0} г." if not p.get("on_loan") else "аренда"),
-                                 f"{p.get('salary', 0):,}", "Да" if p["available"] else "Нет"] for p in self._players])
+                                 f"{p.get('salary', 0):,}",
+                                 "Да" if p["available"] else ("LTIR" if p.get("is_ltir") else "Травма")] for p in self._players])
+        self._injured = self.ctx.svc.injured_players(cid)
+        fill_table(self.inj_table, [[p["name"], p["position"],
+                                     "LTIR" if p.get("is_ltir") else "Травма",
+                                     "до конца сезона" if (p.get("injury_matches") or 0) < 0 else (p.get("injury_matches") or 0),
+                                     p.get("injury_text") or ""] for p in self._injured])
         ctrl = self.ctx.svc.controlled_club_id()
         for combo in (self.buyer_combo, self.sign_buyer_combo):
             combo.blockSignals(True); combo.clear()
@@ -191,7 +210,38 @@ class SquadsPage(QWidget):
             nm = next((c["name"] for c in self._clubs if c["id"] == ctrl), "?")
             self.budget_label.setText(f"Управляемый клуб: {nm} · Бюджет: ${self.ctx.svc.club_budget(ctrl):,} · "
                                       f"Зарплатная ведомость (контракты): ${self.ctx.svc.club_payroll(ctrl):,} · "
+                                      f"В потолок зарплат: ${self.ctx.svc.cap_payroll(ctrl):,} · "
                                       f"Престиж: {self.ctx.svc.club_prestige(ctrl)}")
+
+    def _selected_injured(self):
+        rows = self.inj_table.selectionModel().selectedRows()
+        if not rows or not getattr(self, "_injured", None):
+            return None
+        return self._injured[rows[0].row()]
+
+    def _heal_injured(self):
+        p = self._selected_injured()
+        if not p: return
+        try:
+            self.ctx.svc.heal_player(p["id"]); self.ctx.changed()
+        except Exception as e: _err(self, e)
+
+    def _to_ltir(self):
+        p = self._selected_injured()
+        if not p: return
+        try:
+            self.ctx.svc.injure_player(p["id"], matches=-1, note="Долговременная травма (LTIR)")
+            self.ctx.changed()
+        except Exception as e: _err(self, e)
+
+    def _ltir_to_injured(self):
+        p = self._selected_injured()
+        if not p: return
+        try:
+            self.ctx.svc.god_set_player(p["id"], is_ltir=0, injury_matches=6, available=0,
+                                        injury_text="Травма (после долговременного списка)")
+            self.ctx.changed()
+        except Exception as e: _err(self, e)
 
     def _fill(self):
         rows = self.table.selectionModel().selectedRows()

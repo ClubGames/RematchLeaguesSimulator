@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS players(
  defense INTEGER NOT NULL DEFAULT 60, goalkeeping INTEGER NOT NULL DEFAULT 40,
  stamina INTEGER NOT NULL DEFAULT 60,
  contract_years INTEGER NOT NULL DEFAULT 0, salary INTEGER NOT NULL DEFAULT 0,
- on_loan INTEGER NOT NULL DEFAULT 0, is_ltir INTEGER NOT NULL DEFAULT 0);
+ on_loan INTEGER NOT NULL DEFAULT 0, is_ltir INTEGER NOT NULL DEFAULT 0,
+ injury_matches INTEGER NOT NULL DEFAULT 0, injury_text TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS club_seasons(
  id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL REFERENCES seasons(id),
  club_id INTEGER NOT NULL REFERENCES clubs(id), conference_id INTEGER, division_id INTEGER,
@@ -131,7 +132,8 @@ def _migrate(conn) -> None:
     # контракты игроков (срок/зарплата/аренда/LTIR) и престиж клубов — поля из файлов заявок сезона 13
     _pcols = [r[1] for r in conn.execute("PRAGMA table_info(players)")]
     for _col, _ty in (("contract_years", "INTEGER NOT NULL DEFAULT 0"), ("salary", "INTEGER NOT NULL DEFAULT 0"),
-                      ("on_loan", "INTEGER NOT NULL DEFAULT 0"), ("is_ltir", "INTEGER NOT NULL DEFAULT 0")):
+                      ("on_loan", "INTEGER NOT NULL DEFAULT 0"), ("is_ltir", "INTEGER NOT NULL DEFAULT 0"),
+                      ("injury_matches", "INTEGER NOT NULL DEFAULT 0"), ("injury_text", "TEXT NOT NULL DEFAULT ''")):
         if _col not in _pcols:
             conn.execute(f"ALTER TABLE players ADD COLUMN {_col} {_ty}")
     if "prestige" not in cols:

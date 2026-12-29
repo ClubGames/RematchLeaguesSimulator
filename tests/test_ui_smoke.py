@@ -13,8 +13,8 @@ def test_main_window_all_pages(tmp_path):
     app = QApplication.instance() or QApplication([])
     from rematch_manager.ui.main_window import MainWindow
     w = MainWindow(db_path=tmp_path / "ui.db")
-    assert w.stack.count() == 12
-    for i in range(12):
+    assert w.stack.count() == 13
+    for i in range(w.stack.count()):
         w.stack.setCurrentIndex(i); app.processEvents()
     sid = w.ctx.season_id()
     _nr = w.svc.next_round(sid) or 1

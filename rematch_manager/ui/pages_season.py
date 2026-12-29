@@ -55,8 +55,8 @@ class CalendarPage(QWidget):
         self.lbl_valid = QLabel(""); self.lbl_valid.setWordWrap(True); ml.addWidget(self.lbl_valid)
         # авторы голов/передач хозяев и гостей
         pair = QHBoxLayout()
-        ch, self.home_scorers_box = self._scorer_card("Хозяева: голы / пасы / сейвы / пропущ.")
-        ca, self.away_scorers_box = self._scorer_card("Гости: голы / пасы / сейвы / пропущ.")
+        ch, self.home_scorers_box = self._scorer_card("Хозяева: голы / пасы / сейвы / пропущ. / травма", 0)
+        ca, self.away_scorers_box = self._scorer_card("Гости: голы / пасы / сейвы / пропущ. / травма", 1)
         pair.addWidget(ch, 1); pair.addWidget(ca, 1); ml.addLayout(pair, 1)
         # вратари и сейвы
         self.home_keeper = QComboBox(); self.away_keeper = QComboBox()
@@ -78,7 +78,7 @@ class CalendarPage(QWidget):
         self.b_save = QPushButton("Сохранить результат"); self.b_save.setObjectName("Primary"); self.b_save.clicked.connect(self.save_manual)
         b_clear = QPushButton("Сбросить ввод"); b_clear.clicked.connect(self.reset_manual)
         brow.addWidget(self.b_save); brow.addWidget(b_clear); brow.addStretch(); ml.addLayout(brow)
-        ml.addWidget(muted("Голы авторов должны в сумме давать счёт своей команды. Сейвы и пропущенные вписываются КАЖДОМУ игроку трио (в Rematch вратарь меняется после гола): сумма пропущенных команды = голам соперника. В трио максимум 3 участника с голами/передачами/сейвами/пропущенными, включая вратаря."))
+        ml.addWidget(muted("Голы авторов должны в сумме давать счёт своей команды. Сейвы и пропущенные вписываются КАЖДОМУ игроку трио (в Rematch вратарь меняется после гола): сумма пропущенных команды = голам соперника. В трио максимум 3 участника с голами/передачами/сейвами/пропущенными, включая вратаря. ТРАВМА: в колонке «Травма» укажите, на сколько матчей выбывает игрок (30 = долговременный список до конца сезона); кнопкой «Замена» оформите выход вместо него запасного — замена не входит в трио и может забивать/спасать в этом матче."))
         root.addWidget(mc, 3)
         self._scorer_spins = {}; self._keeper_default = {}
         self._last_fid = "__none__"; self._building = False
@@ -89,11 +89,13 @@ class CalendarPage(QWidget):
         self.away_keeper.currentIndexChanged.connect(lambda *_: self._validate_manual())
         ctx.register_refresh(self.refresh)
 
-    def _scorer_card(self, title):
+    def _scorer_card(self, title, side=0):
         c, l = card(title)
         hdr = QHBoxLayout()
-        for txt, fixed in (("Игрок", 0), ("Голы", 54), ("Пасы", 54), ("Сейвы", 54), ("Пропущ.", 58)):
+        for txt, fixed in (("Игрок", 0), ("Голы", 54), ("Пасы", 54), ("Сейвы", 54), ("Пропущ.", 58), ("Травма", 54)):
             h = QLabel(txt); h.setObjectName("Muted")
+            if txt == "Травма":
+                h.setToolTip("Сколько матчей пропустит игрок из-за травмы в этом матче (0 — нет травмы, 30 — долговременный список LTIR до конца сезона)")
             if fixed:
                 h.setFixedWidth(fixed); h.setAlignment(Qt.AlignCenter)
             hdr.addWidget(h, 1 if not fixed else 0)
@@ -102,7 +104,50 @@ class CalendarPage(QWidget):
         box = QWidget(); box.setLayout(QVBoxLayout())
         box.layout().setContentsMargins(2, 4, 2, 4); box.layout().setSpacing(3)
         scroll.setWidget(box); l.addWidget(scroll, 1)
+        # замена из-за травмы: вышедший игрок не входит в трио (иначе в протоколе >3 человек)
+        if not hasattr(self, "_subs"):
+            self._subs = {0: {}, 1: {}}; self._sub_in = {}; self._sub_out = {}; self._sub_lbl = {}; self._subs_fid = None; self._sub_names = {}
+        srow = QHBoxLayout()
+        cin = QComboBox(); cout = QComboBox()
+        cin.setToolTip("Вышедший на замену игрок"); cout.setToolTip("Вместо кого (отмечен в колонке «Травма»)")
+        self._sub_in[side] = cin; self._sub_out[side] = cout
+        badd = QPushButton("Замена +"); badd.clicked.connect(lambda *_: self._add_sub(side))
+        bclr = QPushButton("Сброс замен"); bclr.clicked.connect(lambda *_: self._clear_subs(side))
+        slbl = QLabel("Замен из-за травм нет"); slbl.setObjectName("Muted"); slbl.setWordWrap(True)
+        self._sub_lbl[side] = slbl
+        srow.addWidget(QLabel("вышел:")); srow.addWidget(cin, 1); srow.addWidget(QLabel("вместо:")); srow.addWidget(cout, 1)
+        srow.addWidget(badd); srow.addWidget(bclr); l.addLayout(srow); l.addWidget(slbl)
         return c, box
+
+    def _refresh_subs_label(self, side):
+        subs = getattr(self, "_subs", {}).get(side, {})
+        names = getattr(self, "_sub_names", {})
+        if not subs:
+            self._sub_lbl[side].setText("Замен из-за травм нет")
+        else:
+            self._sub_lbl[side].setText("Замены: " + "; ".join(
+                f"{names.get(i, '?')} вместо {names.get(o, '?')}" for i, o in subs.items()))
+
+    def _add_sub(self, side):
+        if not hasattr(self, "_subs"):
+            return
+        cin, cout = self._sub_in[side], self._sub_out[side]
+        i_id, o_id = cin.currentData(), cout.currentData()
+        if not i_id or not o_id or i_id == o_id:
+            return
+        entry = self._scorer_spins.get((side, o_id))
+        if not entry or not entry[4].value():
+            self._sub_lbl[side].setText("Сначала укажите травму у поменяемого игрока (колонка «Травма» > 0)")
+            return
+        self._subs[side][i_id] = o_id
+        self._refresh_subs_label(side)
+        self._validate_manual()
+
+    def _clear_subs(self, side):
+        if hasattr(self, "_subs"):
+            self._subs[side] = {}
+            self._refresh_subs_label(side)
+            self._validate_manual()
 
     def refresh(self):
         sid = self.ctx.season_id()
@@ -181,6 +226,21 @@ class CalendarPage(QWidget):
                 if keeper_combo.count():
                     keeper_combo.setCurrentIndex(default_idx)
                 self._keeper_default[side] = keeper_combo.currentIndex()
+                if not hasattr(self, "_subs"):
+                    self._subs = {0: {}, 1: {}}; self._sub_in = {}; self._sub_out = {}; self._sub_lbl = {}; self._subs_fid = None; self._sub_names = {}
+                if self._subs_fid != fid:
+                    self._subs = {0: {}, 1: {}}
+                self._subs_fid = fid
+                for _combo in (self._sub_in.get(side), self._sub_out.get(side)):
+                    if _combo is not None:
+                        _combo.blockSignals(True); _combo.clear()
+                        for _p in players:
+                            if _p["available"]:
+                                _combo.addItem(f"№{_p['number']} {_p['name']}", _p["id"])
+                                self._sub_names[_p["id"]] = _p["name"]
+                        _combo.blockSignals(False)
+                if side in getattr(self, "_sub_lbl", {}):
+                    self._refresh_subs_label(side)
                 for p in players:
                     r = QHBoxLayout(); r.setContentsMargins(2, 2, 2, 2); r.setSpacing(6)
                     label = f"№{p['number']}  {p['name']}  ·  {pos_short.get(p['position'], p['position'])}"
@@ -196,13 +256,15 @@ class CalendarPage(QWidget):
                     as_ = QSpinBox(); as_.setRange(0, 15); as_.setFixedWidth(54); as_.setAlignment(Qt.AlignCenter)
                     sv = QSpinBox(); sv.setRange(0, 60); sv.setFixedWidth(54); sv.setAlignment(Qt.AlignCenter)
                     cs = QSpinBox(); cs.setRange(0, 15); cs.setFixedWidth(58); cs.setAlignment(Qt.AlignCenter)
+                    inj = QSpinBox(); inj.setRange(0, 30); inj.setFixedWidth(54); inj.setAlignment(Qt.AlignCenter)
+                    inj.setToolTip("Травма в этом матче: на сколько матчей выбывает (30 = долговременный список LTIR до конца сезона)")
                     if not p["available"]:
-                        gs.setEnabled(False); as_.setEnabled(False); sv.setEnabled(False); cs.setEnabled(False)
-                    for _sp in (gs, as_, sv, cs):
+                        gs.setEnabled(False); as_.setEnabled(False); sv.setEnabled(False); cs.setEnabled(False); inj.setEnabled(False)
+                    for _sp in (gs, as_, sv, cs, inj):
                         _sp.valueChanged.connect(lambda *_: self._validate_manual())
-                    r.addWidget(lbl, 1); r.addWidget(gs); r.addWidget(as_); r.addWidget(sv); r.addWidget(cs)
+                    r.addWidget(lbl, 1); r.addWidget(gs); r.addWidget(as_); r.addWidget(sv); r.addWidget(cs); r.addWidget(inj)
                     wrap = QWidget(); wrap.setLayout(r); wrap.setMinimumHeight(32); box.layout().addWidget(wrap)
-                    self._scorer_spins[(side, p["id"])] = (gs, as_, sv, cs)
+                    self._scorer_spins[(side, p["id"])] = (gs, as_, sv, cs, inj)
                 box.layout().addStretch()
         finally:
             self._building = False
@@ -210,7 +272,7 @@ class CalendarPage(QWidget):
 
     def _collect(self, side):
         out = {}
-        for (sd, pid), (gs, as_, _sv, _cs) in self._scorer_spins.items():
+        for (sd, pid), (gs, as_, _sv, _cs, _inj) in self._scorer_spins.items():
             if sd == side and (gs.value() or as_.value()):
                 out[pid] = (gs.value(), as_.value())
         return out
@@ -219,9 +281,11 @@ class CalendarPage(QWidget):
         """Сейвы/пропущенные каждого игрока (правило Rematch: вратарь меняется после гола,
         поэтому сейвы и пропущенные вписываются любому из трио, а не только вратарю)."""
         out = {}
-        for (sd, pid), (_gs, _as, sv, cs) in self._scorer_spins.items():
-            if sd == side and (sv.value() or cs.value()):
-                out[pid] = {"saves": sv.value(), "conceded": cs.value()}
+        subs = getattr(self, "_subs", {}).get(side, {})
+        for (sd, pid), (_gs, _as, sv, cs, inj) in self._scorer_spins.items():
+            if sd == side and (sv.value() or cs.value() or inj.value() or pid in subs):
+                out[pid] = {"saves": sv.value(), "conceded": cs.value(),
+                            "injured_matches": inj.value(), "sub_for": subs.get(pid)}
         return out
 
     def _reset_score_inputs(self):
@@ -264,14 +328,18 @@ class CalendarPage(QWidget):
             problems.append(f"пропущенные хозяев: распределено {conc_h} из {ag} голов гостей — впишите пропущенные каждому игроку трио")
         if as_ and conc_a != hg:
             problems.append(f"пропущенные гостей: распределено {conc_a} из {hg} голов хозяев — впишите пропущенные каждому игроку трио")
-        for side_name, assign, keeper_combo, _ps in (("хозяев", ha, self.home_keeper, hs), ("гостей", aa, self.away_keeper, as_)):
-            trio = {pid for pid, (g, a) in assign.items() if g or a}
-            trio |= {pid for pid, v in _ps.items() if v["saves"] or v["conceded"]}
+        for side_idx, (side_name, assign, keeper_combo, _ps) in enumerate((("хозяев", ha, self.home_keeper, hs), ("гостей", aa, self.away_keeper, as_))):
+            _subids = set(getattr(self, "_subs", {}).get(side_idx, {}))
+            trio = {pid for pid, (g, a) in assign.items() if g or a} - _subids
+            trio |= {pid for pid, v in _ps.items() if (v["saves"] or v["conceded"] or v.get("injured_matches")) and pid not in _subids}
             kid = keeper_combo.currentData()
-            if kid:
+            if kid and kid not in _subids:
                 trio.add(kid)
             if len(trio) > 3:
-                problems.append(f"у {side_name} больше 3 участников трио (вратарь + авторы) — максимум 3")
+                problems.append(f"у {side_name} больше 3 участников трио (вратарь + авторы) — максимум 3 (замены из-за травм в трио не входят)")
+            for _pid, _for in getattr(self, "_subs", {}).get(side_idx, {}).items():
+                if _for not in _ps or not _ps[_for].get("injured_matches"):
+                    problems.append(f"у {side_name}: замена вместо игрока без отмеченной травмы")
         if problems:
             self.lbl_valid.setText("✗ " + "; ".join(problems) + ".")
             self.lbl_valid.setStyleSheet("color:#f87171;font-weight:600")
@@ -283,8 +351,13 @@ class CalendarPage(QWidget):
             self.b_save.setEnabled(True)
 
     def reset_manual(self):
-        for gs, as_, sv, cs in self._scorer_spins.values():
-            gs.setValue(0); as_.setValue(0); sv.setValue(0); cs.setValue(0)
+        for gs, as_, sv, cs, inj in self._scorer_spins.values():
+            gs.setValue(0); as_.setValue(0); sv.setValue(0); cs.setValue(0); inj.setValue(0)
+        if hasattr(self, "_subs"):
+            self._subs = {0: {}, 1: {}}
+            for _sd in (0, 1):
+                if _sd in self._sub_lbl:
+                    self._refresh_subs_label(_sd)
         self._reset_score_inputs()
         for side, combo in enumerate((self.home_keeper, self.away_keeper)):
             if side in self._keeper_default and combo.count():

@@ -50,7 +50,10 @@ def test_manual_overtime_golden_goal(env):
 def test_transfers_and_budget(env):
     s, conn, sid, lid = env
     city = s._club_by_name("Манчестер Сити"); real = s._club_by_name("Реал Мадрид")
-    star = max(s.club_players(real), key=lambda p: p["overall"])
+    # лимит 8 игроков в команде: освобождаем место слабейшим полевым игроком Сити
+    _weak = min((q for q in s.club_players(city) if q["position"] != "Вратарь"), key=lambda q: q["salary"])
+    s.release_player(_weak["id"])
+    star = max((p for p in s.club_players(real) if p["position"] != "Вратарь"), key=lambda p: p["overall"])
     price_before = s.club_budget(city)
     paid = s.buy_player(city, star["id"])
     assert paid > 0 and s.club_budget(city) == price_before - paid
