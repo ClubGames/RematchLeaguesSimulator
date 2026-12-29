@@ -1,0 +1,103 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+import pytest
+from rematch_manager.db import connect
+from rematch_manager.seed import seed_zplr
+from rematch_manager.services import Service
+
+@pytest.fixture()
+def env(tmp_path):
+    conn = connect(tmp_path / "m.db"); lid = seed_zplr(conn); s = Service(conn)
+    sid = s.create_season(lid, 1); s.build_calendar(sid, "conference")
+    return s, conn, sid, lid
+
+def test_manual_result_entry(env):
+    s, conn, sid, lid = env
+    fx = conn.execute("SELECT * FROM fixtures WHERE round=1 ORDER BY home_id LIMIT 1").fetchone()
+    home = s.club_players(fx["home_id"]); away = s.club_players(fx["away_id"])
+    assign_h = {home[3]["id"]: (2, 1), home[4]["id"]: (1, 0)}  # 3 гола, 1 пас у первого
+    assign_a = {away[3]["id"]: (2, 0)}
+    mid = s.enter_result(fx["id"], 3, 2, overtime=False, home_assign=assign_h, away_assign=assign_a,
+                         home_keeper_id=home[0]["id"], away_keeper_id=away[0]["id"], home_saves=4, away_saves=2)
+    m = conn.execute("SELECT * FROM matches WHERE id=?", (mid,)).fetchone()
+    assert (m["home_goals"], m["away_goals"], m["overtime"]) == (3, 2, 0) and m["winner_id"] == fx["home_id"]
+    st = {r["player_id"]: r for r in conn.execute("SELECT * FROM player_match_stats WHERE match_id=?", (mid,))}
+    assert st[home[3]["id"]]["goals"] == 2 and st[home[3]["id"]]["assists"] == 1
+    assert st[home[0]["id"]]["saves"] == 4 and st[home[0]["id"]]["conceded"] == 2
+    # повторный ввод запрещён
+    with pytest.raises(ValueError):
+        s.enter_result(fx["id"], 1, 0, home_assign={home[3]["id"]: (1, 0)}, away_assign={})
+    # ничья запрещена; сумма голов не сходится — тоже ошибка
+    fx2 = conn.execute("SELECT * FROM fixtures WHERE round=1 AND match_id IS NULL ORDER BY home_id LIMIT 1").fetchone()
+    with pytest.raises(ValueError):
+        s.enter_result(fx2["id"], 2, 2, home_assign={}, away_assign={})
+    with pytest.raises(ValueError):
+        s.enter_result(fx2["id"], 5, 0, home_assign={home[3]["id"]: (1, 0)}, away_assign={})
+
+def test_manual_overtime_golden_goal(env):
+    s, conn, sid, lid = env
+    fx = conn.execute("SELECT * FROM fixtures WHERE round=1 ORDER BY home_id LIMIT 1").fetchone()
+    home = s.club_players(fx["home_id"]); away = s.club_players(fx["away_id"])
+    mid = s.enter_result(fx["id"], 4, 3, overtime=True,
+                         home_assign={home[3]["id"]: (4, 0)}, away_assign={away[3]["id"]: (3, 0)})
+    m = conn.execute("SELECT * FROM matches WHERE id=?", (mid,)).fetchone()
+    assert m["overtime"] == 1 and (m["regular_home"], m["regular_away"]) == (3, 3)
+    tables = s.division_tables(sid)
+    row = next(r for t in tables.values() for r in t if r["club_id"] == fx["home_id"])
+    assert row["points"] == 2 and row["wo"] == 1  # ВО = 2 очка
+
+def test_transfers_and_budget(env):
+    s, conn, sid, lid = env
+    city = s._club_by_name("Манчестер Сити"); real = s._club_by_name("Реал Мадрид")
+    star = max(s.club_players(real), key=lambda p: p["overall"])
+    price_before = s.club_budget(city)
+    paid = s.buy_player(city, star["id"])
+    assert paid > 0 and s.club_budget(city) == price_before - paid
+    assert s.club_budget(real) > 0
+    assert any(p["id"] == star["id"] for p in s.club_players(city))
+    assert conn.execute("SELECT COUNT(*) n FROM transfers WHERE player_id=?", (star["id"],)).fetchone()["n"] == 1
+    # свободный агент
+    s.release_player(star["id"])
+    assert any(p["id"] == star["id"] and p["club_name"] == "Свободный агент" for p in s.market_players())
+    s.buy_player(real, star["id"], price=1000)
+    # недостаточно бюджета
+    poor = s._club_by_name("Ренн")
+    conn.execute("UPDATE clubs SET budget=100 WHERE id=?", (poor,)); conn.commit()
+    with pytest.raises(ValueError):
+        s.buy_player(poor, star["id"], price=10**9)
+
+def test_controlled_club_switch(env):
+    s, conn, sid, lid = env
+    city = s._club_by_name("Манчестер Сити"); psg = s._club_by_name("ПСЖ")
+    s.set_controlled_club(city); assert s.controlled_club_id() == city
+    s.set_controlled_club(psg); assert s.controlled_club_id() == psg
+    mid = s.simulate_club_next(sid, psg, seed=3)
+    assert conn.execute("SELECT COUNT(*) n FROM matches WHERE id=? AND (home_id=? OR away_id=?)", (mid, psg, psg)).fetchone()["n"] == 1
+
+def test_import_history_12_13(tmp_path):
+    src = Path(__file__).parent.parent / "ЗПЛРвсяИстория.txt"
+    if not src.exists(): pytest.skip("нет исторического файла")
+    conn = connect(tmp_path / "h.db"); lid = seed_zplr(conn); s = Service(conn)
+    r = s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
+    assert not r.get("already") and r["season12_table_rows"] == 40 and r["season13_start_round"] == 29
+    seasons = {x["number"]: x for x in s.seasons(lid)}
+    assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
+    champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[12]["id"],)).fetchone()
+    assert conn.execute("SELECT name FROM clubs WHERE id=?", (champ[0],)).fetchone()[0] == "Манчестер Сити"
+    s13 = seasons[13]["id"]
+    assert s.season_start_round(s13) == 29 and s.next_round(s13) == 29
+    divA = [t for n, t in s.division_tables(s13).items() if "A" in n][0]
+    city = next(r for r in divA if r["club_id"] == s._club_by_name("Манчестер Сити"))
+    assert (city["played"], city["points"]) == (28, 53) and city["place"] == 1
+    ugly = conn.execute("SELECT * FROM players WHERE last_name='Ugly'").fetchone()
+    assert ugly is not None and ugly["club_id"] == s._club_by_name("Манчестер Сити")
+    stats = {p["name"]: p for p in s.player_stats(s13)}
+    assert stats["Иван Ugly"]["goals"] == 79 and stats["Иван Ugly"]["matches"] == 35
+    assert conn.execute("SELECT COUNT(*) n FROM matches WHERE stage='historical'").fetchone()["n"] == 2
+    assert s.controlled_club_id() == s._club_by_name("Манчестер Сити")
+    # идемпотентность
+    assert s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore")).get("already")
+    # далее пользователь продолжает с 29 тура — симулируется только он
+    n = s.simulate_round(s13, 29, seed=1)
+    assert n == 20

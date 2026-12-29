@@ -179,7 +179,8 @@ class HistoryPage(QWidget):
         b1 = QPushButton("Импортировать .txt (ЗПЛРвсяИстория / ПЛРс4сезона)"); b1.clicked.connect(self.do_import)
         b2 = QPushButton("Экспорт JSON"); b2.clicked.connect(self.export_json)
         b3 = QPushButton("Экспорт CSV"); b3.clicked.connect(self.export_csv)
-        for b in (b1, b2, b3): row.addWidget(b)
+        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 12–13 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
+        for b in (b1, b2, b3, b4): row.addWidget(b)
         row.addStretch(); l2.addLayout(row); lay.addWidget(c2)
         self.warnings_view = __import__("PySide6.QtWidgets", fromlist=["QPlainTextEdit"]).QPlainTextEdit()
         self.warnings_view.setReadOnly(True); self.warnings_view.setPlaceholderText("Предупреждения импорта и противоречия исторических файлов появятся здесь…")
@@ -195,7 +196,17 @@ class HistoryPage(QWidget):
             rows.append([s["lname"], s["name"], s["status"], names.get(champ.get(s["id"]), "—")])
         fill_table(self.seasons_table, rows)
         warns = conn.execute("SELECT source_file,line_no,message FROM import_warnings ORDER BY id DESC LIMIT 200").fetchall()
-        self.warnings_view.setPlainText("\n".join(f"[{w['source_file']}:{w['line_no']}] {w['message']}" for w in warns) or "Предупреждений нет.")
+        text = "\n".join(f"[{w['source_file']}:{w['line_no']}] {w['message']}" for w in warns) or "Предупреждений нет."
+        hist = conn.execute("SELECT s.number, h.div_letter, h.div_name, h.club_name, h.played, h.w, h.wo, h.po, h.l, h.gf, h.ga, h.points FROM historical_tables h JOIN seasons s ON s.id=h.season_id ORDER BY s.number, h.div_letter, h.points DESC").fetchall()
+        if hist:
+            text += "\n\n=== ИСТОРИЧЕСКИЕ ТАБЛИЦЫ (импорт из файла) ===\n"
+            cur = None
+            for h in hist:
+                key = (h["number"], h["div_letter"], h["div_name"])
+                if key != cur:
+                    text += f"\nСезон {h['number']} · Дивизион {h['div_letter']} «{h['div_name']}»\n"; cur = key
+                text += f"{h['club_name']}: И{h['played']} В{h['w']} ВО{h['wo']} ПО{h['po']} П{h['l']} {h['gf']}:{h['ga']} — {h['points']} очков\n"
+        self.warnings_view.setPlainText(text)
 
     def do_import(self):
         from ..history_import import import_into_db
@@ -219,5 +230,22 @@ class HistoryPage(QWidget):
         d = QFileDialog.getExistingDirectory(self, "Папка для CSV")
         if d: self.ctx.svc.export_csvs(Path(d)); QMessageBox.information(self, "Готово", "CSV-файлы клубов, игроков, матчей и календаря сохранены.")
 
+    def import_12_13(self):
+        fn, _ = QFileDialog.getOpenFileName(self, "Файл истории ЗПЛР", "", "Text (*.txt);;All (*.*)")
+        if not fn: return
+        text = Path(fn).read_text(encoding="utf-8", errors="ignore")
+        try:
+            r = self.ctx.svc.import_history_12_13(text, Path(fn).name)
+            if r.get("already"):
+                QMessageBox.information(self, "Импорт", "Сезоны 12–13 уже импортированы ранее (импорт идемпотентен).")
+            else:
+                QMessageBox.information(self, "Импорт завершён",
+                    f"Сезон 12: строк итоговых таблиц {r.get('season12_table_rows')}, матчей плей-офф {r.get('season12_playoff_matches')}. Чемпион — Манчестер Сити.\n"
+                    f"Сезон 13: старт с 29-го тура, офсеты дивизиона A: {r.get('season13_divA_offsets')} клубов, управляемый клуб — Манчестер Сити.\n"
+                    "Чего нет в файле (сезоны 2–11, туры 1–26 сезона 13 кроме таблицы A, таблицы B–H после 28) — см. предупреждения ниже; ничего не выдумано.")
+        except Exception as e: _err(self, e)
+        self.ctx.reload_seasons(); self.ctx.changed()
+
 def head_label(t):
     l = QLabel(t); l.setObjectName("CardTitle"); l.setStyleSheet("font-size:22px"); return l
+

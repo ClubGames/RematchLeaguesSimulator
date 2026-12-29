@@ -11,18 +11,49 @@ from ..simulator import PlayerView, simulate_match
 class CalendarPage(QWidget):
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
-        lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
-        lay.addWidget(head_label("Календарь"))
+        from PySide6.QtWidgets import QSpinBox as _SB
+        root = QHBoxLayout(self); root.setContentsMargins(18, 16, 18, 16); root.setSpacing(12)
+        left = QVBoxLayout()
+        left.addWidget(head_label("Календарь"))
         row = QHBoxLayout()
         self.round_spin = QSpinBox(); self.round_spin.setRange(1, 100); self.round_spin.valueChanged.connect(self.refresh)
         b_prev = QPushButton("◀ Тур"); b_prev.clicked.connect(lambda: self.round_spin.setValue(max(1, self.round_spin.value()-1)))
         b_next = QPushButton("Тур ▶"); b_next.clicked.connect(lambda: self.round_spin.setValue(self.round_spin.value()+1))
         b_sim = QPushButton("Симулировать тур"); b_sim.setObjectName("Primary"); b_sim.clicked.connect(self.sim_round)
         b_goto = QPushButton("К ближайшему туру"); b_goto.clicked.connect(self.goto_next)
-        for w in (b_prev, self.round_spin, b_next, b_sim, b_goto): row.addWidget(w)
-        row.addStretch(); lay.addLayout(row)
+        for w in (b_prev, self.round_spin, b_next, b_sim, b_goto): left_row_add(row, w)
+        row.addStretch(); left.addLayout(row)
         self.table = table_widget(["Матч", "Счёт", "Статус"])
-        c, l = card("Матчи тура (ЗПЛР: 20 матчей — 10 на конференцию)"); l.addWidget(self.table); lay.addWidget(c, 1)
+        c, l = card("Матчи тура (ЗПЛР: 20 матчей — 10 на конференцию)"); l.addWidget(self.table); left.addWidget(c, 1)
+        root.addLayout(left, 3)
+        # --- ручной ввод результата (режим менеджера) ---
+        mc, ml = card("Ввести результат вручную")
+        ml.addWidget(muted("Вы сами вводите счёт и авторов голов матча своей команды (или любого матча). Ничья по правилам Rematch невозможна: при равном основном времени отметьте овертайм и счёт с разницей в 1 мяч."))
+        self.fx_combo = QComboBox(); self.fx_combo.currentIndexChanged.connect(self._build_scorers)
+        ml.addWidget(self.fx_combo)
+        srow = QHBoxLayout()
+        self.in_hg = QSpinBox(); self.in_hg.setRange(0, 20)
+        self.in_ag = QSpinBox(); self.in_ag.setRange(0, 20)
+        self.chk_ot = QCheckBox("Овертайм (золотой гол)")
+        for w in (QLabel("Голы дом:"), self.in_hg, QLabel("Голы гость:"), self.in_ag, self.chk_ot): srow.addWidget(w)
+        ml.addLayout(srow)
+        self.home_scorers_box = QWidget(); self.home_scorers_box.setLayout(QVBoxLayout())
+        self.away_scorers_box = QWidget(); self.away_scorers_box.setLayout(QVBoxLayout())
+        pair = QHBoxLayout()
+        ch, lh2 = card("Авторы голов хозяев (Г / П)"); lh2.addWidget(self.home_scorers_box); pair.addWidget(ch)
+        ca, la2 = card("Авторы голов гостей (Г / П)"); la2.addWidget(self.away_scorers_box); pair.addWidget(ca)
+        ml.addLayout(pair, 1)
+        krow = QHBoxLayout()
+        self.home_keeper = QComboBox(); self.away_keeper = QComboBox()
+        self.home_saves = QSpinBox(); self.home_saves.setRange(0, 60)
+        self.away_saves = QSpinBox(); self.away_saves.setRange(0, 60)
+        for w in (QLabel("Вратарь хозяев:"), self.home_keeper, QLabel("Сейвы:"), self.home_saves,
+                  QLabel("Вратарь гостей:"), self.away_keeper, QLabel("Сейвы:"), self.away_saves): krow.addWidget(w)
+        ml.addLayout(krow)
+        b_save = QPushButton("Сохранить введённый результат", ); b_save.setObjectName("Primary"); b_save.clicked.connect(self.save_manual)
+        ml.addWidget(b_save)
+        root.addWidget(mc, 2)
+        self._scorer_spins = {}
         ctx.register_refresh(self.refresh)
 
     def refresh(self):
@@ -38,6 +69,45 @@ class CalendarPage(QWidget):
         fill_table(self.table, [[f"{names.get(r['home_id'],'?')} — {names.get(r['away_id'],'?')}",
                                  f"{r['hg']}:{r['ag']}" + (" ОТ" if r["ot"] else "") if r["hg"] is not None else "—",
                                  "Сыгран" if r["match_id"] else "Не сыгран"] for r in rows])
+        start = self.ctx.svc.season_start_round(sid)
+        self.fx_combo.blockSignals(True); self.fx_combo.clear()
+        self._fx_names = names
+        for f in self.ctx.conn.execute(
+                "SELECT * FROM fixtures WHERE season_id=? AND match_id IS NULL AND round>=? ORDER BY round, home_id LIMIT 200", (sid, start)):
+            self.fx_combo.addItem(f"Тур {f['round']}: {names.get(f['home_id'],'?')} — {names.get(f['away_id'],'?')}", f["id"])
+        self.fx_combo.blockSignals(False)
+        self._build_scorers()
+
+    def _build_scorers(self, *_a):
+        for box in (self.home_scorers_box, self.away_scorers_box):
+            lay = box.layout()
+            while lay.count():
+                w = lay.takeAt(0).widget()
+                if w: w.deleteLater()
+        self._scorer_spins = {}
+        fid = self.fx_combo.currentData()
+        if not fid: return
+        f = self.ctx.conn.execute("SELECT * FROM fixtures WHERE id=?", (fid,)).fetchone()
+        for side, (cid, box, keeper_combo) in enumerate((
+                (f["home_id"], self.home_scorers_box, self.home_keeper),
+                (f["away_id"], self.away_scorers_box, self.away_keeper))):
+            keeper_combo.clear()
+            for p in self.ctx.svc.club_players(cid):
+                keeper_combo.addItem(p["name"], p["id"])
+                if not p["available"]: continue
+                from PySide6.QtWidgets import QSpinBox as _SB
+                r = QHBoxLayout()
+                gs = _SB(); gs.setRange(0, 15); as_ = _SB(); as_.setRange(0, 15)
+                r.addWidget(QLabel(p["name"])); r.addWidget(gs); r.addWidget(as_); r.addStretch()
+                wrap = QWidget(); wrap.setLayout(r); box.layout().addWidget(wrap)
+                self._scorer_spins[(side, p["id"])] = (gs, as_)
+
+    def _collect(self, side):
+        out = {}
+        for (sd, pid), (gs, as_) in self._scorer_spins.items():
+            if sd == side and (gs.value() or as_.value()):
+                out[pid] = (gs.value(), as_.value())
+        return out
 
     def goto_next(self):
         sid = self.ctx.season_id()
@@ -54,6 +124,22 @@ class CalendarPage(QWidget):
             QMessageBox.information(self, "Тур", f"Симулировано матчей: {n}")
         except Exception as e: _err(self, e)
         self.ctx.changed()
+
+    def save_manual(self):
+        fid = self.fx_combo.currentData()
+        if not fid: return QMessageBox.warning(self, "Ошибка", "Нет несыгранных матчей для ввода")
+        try:
+            self.ctx.svc.enter_result(
+                fid, self.in_hg.value(), self.in_ag.value(), overtime=self.chk_ot.isChecked(),
+                home_assign=self._collect(0), away_assign=self._collect(1),
+                home_keeper_id=self.home_keeper.currentData(), away_keeper_id=self.away_keeper.currentData(),
+                home_saves=self.home_saves.value(), away_saves=self.away_saves.value())
+            QMessageBox.information(self, "Готово", "Результат введён вручную и сохранён.")
+        except Exception as e: _err(self, e)
+        self.ctx.changed()
+
+def left_row_add(row, w):
+    row.addWidget(w)
 
 class MatchSimPage(QWidget):
     """Отдельный матч: ручной выбор троек, seed, хронология. Товарищеский можно пересимулировать;
@@ -173,11 +259,54 @@ class SeasonSimPage(QWidget):
         b5 = QPushButton("Симулировать весь плей-офф"); b5.setObjectName("Primary"); b5.clicked.connect(self.sim_all_po)
         for w in (b4, b5): row2.addWidget(w)
         row2.addStretch(); l2.addLayout(row2); lay.addWidget(c2)
-        self.status = QLabel("—"); lay.addWidget(self.status); lay.addStretch()
+        self.status = QLabel("—"); lay.addWidget(self.status)
+        # --- режим менеджера ---
+        c3, l3 = card("Режим менеджера: управляемый клуб")
+        mrow = QHBoxLayout()
+        self.mgr_combo = QComboBox()
+        b_set = QPushButton("Сменить управляемый клуб"); b_set.setObjectName("Primary"); b_set.clicked.connect(self.set_manager_club)
+        b_mysim = QPushButton("Симулировать мой следующий матч"); b_mysim.clicked.connect(self.sim_my_next)
+        b_manual = QPushButton("Ввести результат вручную…"); b_manual.clicked.connect(self.goto_manual)
+        for w in (QLabel("Клуб:"), self.mgr_combo, b_set, b_mysim, b_manual): mrow.addWidget(w)
+        l3.addLayout(mrow)
+        self.mgr_info = muted("—"); l3.addWidget(self.mgr_info)
+        l3.addWidget(muted("Смена управляемого клуба доступна в любой момент (например, после сезона вы можете возглавить другой клуб). Трансферы и ручной ввод — в разделах «Составы» и «Календарь»."))
+        lay.addWidget(c3); lay.addStretch()
         ctx.register_refresh(self.refresh)
+
+    def set_manager_club(self):
+        cid = self.mgr_combo.currentData()
+        if cid:
+            self.ctx.svc.set_controlled_club(cid)
+            QMessageBox.information(self, "Режим менеджера", "Управляемый клуб изменён. Дальнейшие симуляции «моего матча», трансферный рынок и ручной ввод будут от его имени.")
+            self.ctx.changed()
+
+    def sim_my_next(self):
+        sid = self.ctx.season_id(); cid = self.ctx.svc.controlled_club_id()
+        if not sid or not cid: return QMessageBox.warning(self, "Ошибка", "Выберите управляемый клуб")
+        try:
+            self.ctx.svc.simulate_club_next(sid, cid)
+            QMessageBox.information(self, "Матч", "Симулирован следующий матч вашего клуба.")
+        except Exception as e: _err(self, e)
+        self.ctx.changed()
+
+    def goto_manual(self):
+        try: self.ctx.win.nav_buttons[4].click()
+        except Exception: pass
 
     def refresh(self):
         sid = self.ctx.season_id()
+        cur = self.mgr_combo.currentData()
+        self.mgr_combo.blockSignals(True); self.mgr_combo.clear()
+        for c in self.ctx.conn.execute("SELECT id,name FROM clubs WHERE deleted_at IS NULL ORDER BY name"):
+            self.mgr_combo.addItem(c["name"], c["id"])
+        self.mgr_combo.blockSignals(False)
+        ctrl = self.ctx.svc.controlled_club_id()
+        for i in range(self.mgr_combo.count()):
+            if self.mgr_combo.itemData(i) == (ctrl or cur): self.mgr_combo.setCurrentIndex(i)
+        if ctrl:
+            names = {r["id"]: r["name"] for r in self.ctx.conn.execute("SELECT id,name FROM clubs")}
+            self.mgr_info.setText(f"Сейчас вы руководите клубом: {names.get(ctrl,'?')} · Бюджет: ${self.ctx.svc.club_budget(ctrl):,}")
         if not sid: self.status.setText("Выберите сезон"); return
         played = self.ctx.conn.execute("SELECT COUNT(*) n FROM matches WHERE season_id=? AND stage='regular'", (sid,)).fetchone()["n"]
         total = self.ctx.conn.execute("SELECT COUNT(*) n FROM fixtures WHERE season_id=?", (sid,)).fetchone()["n"]

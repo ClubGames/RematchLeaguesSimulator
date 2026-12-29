@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS clubs(
  country TEXT NOT NULL DEFAULT '', conference_id INTEGER REFERENCES conferences(id),
  division_id INTEGER REFERENCES divisions(id), strength INTEGER NOT NULL DEFAULT 70,
  color TEXT NOT NULL DEFAULT '#2563eb', extra_color TEXT NOT NULL DEFAULT '#f8fafc',
- logo_path TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, deleted_at TEXT);
+ logo_path TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, deleted_at TEXT,
+ budget INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS players(
  id INTEGER PRIMARY KEY AUTOINCREMENT, first_name TEXT NOT NULL DEFAULT '',
  last_name TEXT NOT NULL DEFAULT '', number INTEGER,
@@ -97,10 +98,35 @@ CREATE TABLE IF NOT EXISTS historical_snapshots(
  id INTEGER PRIMARY KEY AUTOINCREMENT, source_file TEXT NOT NULL, league_hint TEXT NOT NULL DEFAULT '',
  season_hint TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '',
  parsed_json TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS season_offsets(
+ season_id INTEGER NOT NULL, club_id INTEGER NOT NULL,
+ played INTEGER NOT NULL DEFAULT 0, w INTEGER NOT NULL DEFAULT 0, wo INTEGER NOT NULL DEFAULT 0,
+ po INTEGER NOT NULL DEFAULT 0, l INTEGER NOT NULL DEFAULT 0, gf INTEGER NOT NULL DEFAULT 0,
+ ga INTEGER NOT NULL DEFAULT 0, UNIQUE(season_id, club_id));
+CREATE TABLE IF NOT EXISTS player_stat_offsets(
+ season_id INTEGER NOT NULL, player_id INTEGER NOT NULL,
+ matches INTEGER NOT NULL DEFAULT 0, goals INTEGER NOT NULL DEFAULT 0,
+ assists INTEGER NOT NULL DEFAULT 0, saves INTEGER NOT NULL DEFAULT 0,
+ conceded INTEGER NOT NULL DEFAULT 0, shots INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(season_id, player_id));
+CREATE TABLE IF NOT EXISTS historical_tables(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL REFERENCES seasons(id),
+ div_letter TEXT NOT NULL DEFAULT '', div_name TEXT NOT NULL DEFAULT '', club_id INTEGER,
+ club_name TEXT NOT NULL DEFAULT '', played INTEGER NOT NULL DEFAULT 0, w INTEGER NOT NULL DEFAULT 0,
+ wo INTEGER NOT NULL DEFAULT 0, po INTEGER NOT NULL DEFAULT 0, l INTEGER NOT NULL DEFAULT 0,
+ gf INTEGER NOT NULL DEFAULT 0, ga INTEGER NOT NULL DEFAULT 0, points INTEGER NOT NULL DEFAULT 0,
+ source_note TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS import_warnings(
  id INTEGER PRIMARY KEY AUTOINCREMENT, source_file TEXT NOT NULL, line_no INTEGER,
  message TEXT NOT NULL, choice TEXT NOT NULL DEFAULT '');
 """
+
+def _migrate(conn) -> None:
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(clubs)")]
+    if "budget" not in cols:
+        conn.execute("ALTER TABLE clubs ADD COLUMN budget INTEGER NOT NULL DEFAULT 0")
+    conn.execute("UPDATE clubs SET budget = MAX(200000, (strength-55)*40000) WHERE budget=0 AND deleted_at IS NULL")
+    conn.commit()
 
 def connect(path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
@@ -108,7 +134,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
-    conn.commit()
+    _migrate(conn)
     return conn
 
 def check_integrity(conn) -> str:

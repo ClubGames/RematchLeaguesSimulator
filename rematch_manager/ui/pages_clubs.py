@@ -119,6 +119,21 @@ class SquadsPage(QWidget):
         b_tr = QPushButton("Перевести в клуб…"); b_tr.clicked.connect(self.transfer)
         for w in (self.lbl_overall, b_save, b_new, b_del, self.transfer_combo, b_tr): r3.addWidget(w)
         r3.addStretch(); l2.addLayout(r3); lay.addWidget(c2)
+        # --- трансферный рынок (режим менеджера) ---
+        c3, l3 = card("Трансферный рынок")
+        l3.addWidget(muted("Покупка — игрок уходит в управляемый клуб и списывается из его бюджета (свободные агенты — без клуба-продавца). Продажа — выбранный в таблице выше игрок вашего клуба уходит в выбранный клуб. Цена 0 = авто по рейтингу игрока."))
+        self.market_table = table_widget(["Игрок", "Клуб", "Позиция", "Рейтинг", "Цена $"])
+        l3.addWidget(self.market_table)
+        trow = QHBoxLayout()
+        self.buyer_combo = QComboBox()
+        self.price_spin = __import__("PySide6.QtWidgets", fromlist=["QSpinBox"]).QSpinBox(); self.price_spin.setRange(0, 100000000)
+        b_buy = QPushButton("Купить выбранного на рынке"); b_buy.setObjectName("Primary"); b_buy.clicked.connect(self.buy_selected)
+        b_sell = QPushButton("Продать выбранного игрока (таблица выше)"); b_sell.clicked.connect(self.sell_selected)
+        b_rel = QPushButton("Расторгнуть контракт выбранного"); b_rel.setObjectName("Danger"); b_rel.clicked.connect(self.release_selected)
+        for w in (QLabel("Клуб-покупатель:"), self.buyer_combo, QLabel("Цена $:"), self.price_spin, b_buy, b_sell, b_rel): trow.addWidget(w)
+        l3.addLayout(trow)
+        self.budget_label = muted("Бюджет управляемого клуба: —"); l3.addWidget(self.budget_label)
+        lay.addWidget(c3)
         self.selected_id = None
         ctx.register_refresh(self.refresh)
 
@@ -139,6 +154,17 @@ class SquadsPage(QWidget):
         if not cid: return
         self._players = self.ctx.svc.club_players(cid)
         fill_table(self.table, [[p["name"], p["number"] or "—", p["position"], p["overall"], "Да" if p["available"] else "Нет"] for p in self._players])
+        ctrl = self.ctx.svc.controlled_club_id()
+        self.buyer_combo.blockSignals(True); self.buyer_combo.clear()
+        for c in self._clubs: self.buyer_combo.addItem(c["name"], c["id"])
+        self.buyer_combo.blockSignals(False)
+        for i in range(self.buyer_combo.count()):
+            if self.buyer_combo.itemData(i) == ctrl: self.buyer_combo.setCurrentIndex(i)
+        self._market = self.ctx.svc.market_players(exclude_club_id=cid)
+        fill_table(self.market_table, [[p["name"], p["club_name"], p["position"], p["overall"], f"{p['price']:,}"] for p in self._market])
+        if ctrl:
+            nm = next((c["name"] for c in self._clubs if c["id"] == ctrl), "?")
+            self.budget_label.setText(f"Управляемый клуб: {nm} · Бюджет: ${self.ctx.svc.club_budget(ctrl):,}")
 
     def _fill(self):
         rows = self.table.selectionModel().selectedRows()
@@ -184,3 +210,39 @@ class SquadsPage(QWidget):
         conn.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
                      (self.selected_id, frm, to_club, self.ctx.season_id(), "Перевод через редактор составов"))
         conn.commit(); self._clear(); self.ctx.changed()
+
+    def _market_selected(self):
+        rows = self.market_table.selectionModel().selectedRows()
+        if not rows: return None
+        return self._market[rows[0].row()]
+
+    def buy_selected(self):
+        p = self._market_selected()
+        if not p: return QMessageBox.warning(self, "Ошибка", "Выберите игрока на рынке")
+        buyer = self.buyer_combo.currentData()
+        price = self.price_spin.value() or None
+        try:
+            paid = self.ctx.svc.buy_player(buyer, p["id"], price=price)
+            QMessageBox.information(self, "Трансфер", f"{p['name']} перешёл за ${paid:,}.")
+        except Exception as e: _err(self, e)
+        self.ctx.changed()
+
+    def sell_selected(self):
+        if not self.selected_id: return QMessageBox.warning(self, "Ошибка", "Выберите игрока в таблице состава")
+        buyer = self.buyer_combo.currentData()
+        cur = self._club_id()
+        if buyer == cur: return QMessageBox.warning(self, "Ошибка", "Клуб-покупатель совпадает с текущим клубом игрока")
+        price = self.price_spin.value() or None
+        try:
+            paid = self.ctx.svc.sell_player(self.selected_id, buyer, price=price)
+            QMessageBox.information(self, "Трансфер", f"Игрок продан за ${paid:,}.")
+        except Exception as e: _err(self, e)
+        self._clear(); self.ctx.changed()
+
+    def release_selected(self):
+        if not self.selected_id: return QMessageBox.warning(self, "Ошибка", "Выберите игрока в таблице состава")
+        try:
+            self.ctx.svc.release_player(self.selected_id)
+            QMessageBox.information(self, "Контракт расторгнут", "Игрок стал свободным агентом и появился на трансферном рынке.")
+        except Exception as e: _err(self, e)
+        self._clear(); self.ctx.changed()

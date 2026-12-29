@@ -77,9 +77,10 @@ def seed_zplr(conn, league_name="ЗПЛР (Западная Премьер Ли�
                          (lid, conf_ids[conf], f"Дивизион {letter} — «{divname}»", letter))
         did = d.lastrowid
         for ci, (cname, color, strength) in enumerate(clubs):
+            budget = max(200000, (strength - 55) * 40000)
             c = conn.execute(
-                "INSERT INTO clubs(name,country,conference_id,division_id,strength,color) VALUES(?,?,?,?,?,?)",
-                (cname, country, conf_ids[conf], did, strength, color))
+                "INSERT INTO clubs(name,country,conference_id,division_id,strength,color,budget) VALUES(?,?,?,?,?,?,?)",
+                (cname, country, conf_ids[conf], did, strength, color, budget))
             cid = c.lastrowid
             firsts, lasts = NAMES.get(country, NAMES["Англия"])
             for pi, pos in enumerate(POSSEQ):

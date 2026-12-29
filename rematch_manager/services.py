@@ -134,8 +134,9 @@ class Service:
         return done
 
     def simulate_season(self, season_id: int, seed: int | None = None, max_tours: int | None = None) -> int:
+        start = self.season_start_round(season_id)
         rounds = [r[0] for r in self.c.execute(
-            "SELECT DISTINCT round FROM fixtures WHERE season_id=? ORDER BY round", (season_id,))]
+            "SELECT DISTINCT round FROM fixtures WHERE season_id=? AND round>=? ORDER BY round", (season_id, start))]
         total = 0
         for rnd in rounds[:max_tours] if max_tours else rounds:
             total += self.simulate_round(season_id, rnd, seed=random.Random(seed).randint(0, 2**31 - 1) if seed else None)
@@ -147,8 +148,17 @@ class Service:
         self.c.commit()
         return mid
 
+    def season_start_round(self, season_id: int) -> int:
+        r = self.c.execute("SELECT value FROM settings WHERE key=?", (f"season_start_round_{season_id}",)).fetchone()
+        return int(r["value"]) if r else 1
+
+    def set_season_start_round(self, season_id: int, rnd: int):
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                       (f"season_start_round_{season_id}", str(rnd))); self.c.commit()
+
     def next_round(self, season_id: int) -> int | None:
-        r = self.c.execute("SELECT MIN(round) r FROM fixtures WHERE season_id=? AND match_id IS NULL", (season_id,)).fetchone()
+        start = self.season_start_round(season_id)
+        r = self.c.execute("SELECT MIN(round) r FROM fixtures WHERE season_id=? AND match_id IS NULL AND round>=?", (season_id, start)).fetchone()
         return r["r"] if r and r["r"] is not None else None
 
     def reset_fixtures(self, fixture_ids: list[int]):
@@ -315,6 +325,372 @@ class Service:
             with open(directory / f"{t}.csv", "w", newline="", encoding="utf-8-sig") as fh:
                 w = csv.DictWriter(fh, fieldnames=rows[0].keys()); w.writeheader()
                 for r in rows: w.writerow(dict(r))
+
+
+    # ---------- режим менеджера: управляемый клуб, ручной ввод, трансферы ----------
+    def controlled_club_id(self) -> int | None:
+        r = self.c.execute("SELECT value FROM settings WHERE key='controlled_club_id'").fetchone()
+        return int(r["value"]) if r and r["value"] else None
+
+    def set_controlled_club(self, club_id: int | None):
+        if club_id is None:
+            self.c.execute("DELETE FROM settings WHERE key='controlled_club_id'")
+        else:
+            self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('controlled_club_id',?)", (str(club_id),))
+        self.c.commit()
+
+    def club_budget(self, club_id: int) -> int:
+        r = self.c.execute("SELECT budget FROM clubs WHERE id=?", (club_id,)).fetchone()
+        return int(r["budget"]) if r and r["budget"] else 0
+
+    def _player_row(self, player_id: int) -> dict:
+        r = self.c.execute("SELECT * FROM players WHERE id=?", (player_id,)).fetchone()
+        if r is None: raise ValueError("Игрок не найден")
+        return dict(r)
+
+    def player_price(self, player_id: int) -> int:
+        from .ratings import player_value
+        p = self._player_row(player_id)
+        return player_value(p["position"], {a: p[a] for a in ATTRS})
+
+    def buy_player(self, buyer_id: int, player_id: int, price: int | None = None, note: str = "Трансфер (режим менеджера)") -> int:
+        """Покупка игрока клубом-покупателем (в т.ч. свободный агент). Бюджет проверяется."""
+        p = self._player_row(player_id)
+        seller_id = p["club_id"]
+        if seller_id == buyer_id: raise ValueError("Игрок уже в этом клубе")
+        price = self.player_price(player_id) if price is None else int(price)
+        if price < 0: raise ValueError("Цена не может быть отрицательной")
+        budget = self.club_budget(buyer_id)
+        if budget < price: raise ValueError(f"Не хватает бюджета: нужно ${price:,}, доступно ${budget:,}")
+        self.c.execute("UPDATE clubs SET budget=budget-? WHERE id=?", (price, buyer_id))
+        if seller_id:
+            self.c.execute("UPDATE clubs SET budget=budget+? WHERE id=?", (price, seller_id))
+        self.c.execute("UPDATE players SET club_id=? WHERE id=?", (buyer_id, player_id))
+        self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                       (player_id, seller_id, buyer_id, None, f"{note}. Сумма: ${price:,}"))
+        self.c.commit()
+        return price
+
+    def sell_player(self, player_id: int, buyer_id: int, price: int | None = None) -> int:
+        return self.buy_player(buyer_id, player_id, price, note="Продажа игрока")
+
+    def release_player(self, player_id: int, note: str = "Расторжение контракта"):
+        p = self._player_row(player_id)
+        self.c.execute("UPDATE players SET club_id=NULL WHERE id=?", (player_id,))
+        self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                       (player_id, p["club_id"], None, None, note))
+        self.c.commit()
+
+    def market_players(self, exclude_club_id: int | None = None) -> list[dict]:
+        """Рынок: игроки других клубов и свободные агенты (club_id IS NULL)."""
+        names = {r["id"]: r["name"] for r in self.c.execute("SELECT id,name FROM clubs")}
+        out = []
+        rows = self.c.execute("SELECT * FROM players WHERE club_id IS NULL OR club_id!=? ORDER BY club_id IS NOT NULL, id",
+                              (exclude_club_id or -1,)).fetchall()
+        for r in rows:
+            d = dict(r)
+            d["name"] = (d["first_name"] + " " + d["last_name"]).strip()
+            d["club_name"] = names.get(d["club_id"], "Свободный агент")
+            d["overall"] = overall(d["position"], {a: d[a] for a in ATTRS})
+            d["price"] = self.player_price(d["id"])
+            out.append(d)
+        return out
+
+    def next_fixture_for_club(self, season_id: int, club_id: int):
+        start = self.season_start_round(season_id)
+        return self.c.execute(
+            "SELECT * FROM fixtures WHERE season_id=? AND match_id IS NULL AND round>=? AND (home_id=? OR away_id=?) ORDER BY round, id LIMIT 1",
+            (season_id, start, club_id, club_id)).fetchone()
+
+    def simulate_club_next(self, season_id: int, club_id: int, seed: int | None = None) -> int:
+        f = self.next_fixture_for_club(season_id, club_id)
+        if f is None: raise ValueError("Нет несыгранных матчей этого клуба")
+        return self.simulate_fixture(f["id"], seed=seed)
+
+    def enter_result(self, fixture_id: int, home_goals: int, away_goals: int, overtime: bool = False,
+                     home_assign: dict | None = None, away_assign: dict | None = None,
+                     home_keeper_id: int | None = None, away_keeper_id: int | None = None,
+                     home_saves: int = 0, away_saves: int = 0) -> int:
+        """Ручной ввод результата официального матча (режим менеджера).
+
+        assign: {player_id: (goals, assists)}. Суммы голов должны совпасть со счётом.
+        Ничья запрещена правилами Rematch: при равном счёте укажите победителя (ОТ/золотой гол)."""
+        from .simulator import MatchResult, GoalEvent
+        f = self.c.execute("SELECT * FROM fixtures WHERE id=?", (fixture_id,)).fetchone()
+        if f is None: raise ValueError("Матч календаря не найден")
+        if f["match_id"] is not None: raise ValueError("Матч уже сыгран — результат нельзя ввести повторно")
+        if home_goals < 0 or away_goals < 0: raise ValueError("Счёт не может быть отрицательным")
+        if home_goals == away_goals:
+            raise ValueError("Матч Rematch не может закончиться вничью: укажите победный (золотой) гол.")
+        if overtime and abs(home_goals - away_goals) != 1:
+            raise ValueError("При овертайме разница счёта — ровно 1 мяч (золотой гол).")
+        home_assign = home_assign or {}; away_assign = away_assign or {}
+        if sum(g for g, _ in home_assign.values()) != home_goals:
+            raise ValueError("Авторы голов хозяев не соответствуют счёту")
+        if sum(g for g, _ in away_assign.values()) != away_goals:
+            raise ValueError("Авторы голов гостей не соответствуют счёту")
+        winner_id = f["home_id"] if home_goals > away_goals else f["away_id"]
+        if overtime:
+            reg_h, reg_a = (home_goals - 1, away_goals) if winner_id == f["home_id"] else (home_goals, away_goals - 1)
+        else:
+            reg_h, reg_a = home_goals, away_goals
+        def build_lineup(club_id, assign, keeper_id):
+            views = {p.id: p for p in self.player_views(club_id)}
+            chosen = []
+            if keeper_id and keeper_id in views: chosen.append(views[keeper_id])
+            for pid in assign:
+                if pid in views and views[pid] not in chosen: chosen.append(views[pid])
+            for p in self.auto_lineup(club_id):
+                if len(chosen) >= 3: break
+                if p not in chosen: chosen.append(p)
+            if len(chosen) < 3: raise ValueError("В клубе недостаточно доступных игроков для матча (нужно минимум 3)")
+            return chosen[:3]
+        lh = build_lineup(f["home_id"], home_assign, home_keeper_id)
+        la = build_lineup(f["away_id"], away_assign, away_keeper_id)
+        res = MatchResult(f["home_id"], f["away_id"], home_goals, away_goals, reg_h, reg_a, bool(overtime), winner_id, seed=None)
+        names = {}
+        for p in lh + la: names[p.id] = p.name
+        stats = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh + la}
+        minute = 5.0
+        for cid, assign, is_home, keeper_id, saves in ((f["home_id"], home_assign, True, home_keeper_id, home_saves),
+                                                       (f["away_id"], away_assign, False, away_keeper_id, away_saves)):
+            for pid, (g, a) in assign.items():
+                if pid in stats: stats[pid]["goals"] += g; stats[pid]["assists"] += a; stats[pid]["shots"] += g
+            others = [p for p in (lh if is_home else la)]
+            for pid, (g, _a) in assign.items():
+                for _ in range(g):
+                    golden = overtime and minute >= 4.0 and _ == g - 1 and cid == winner_id and abs(reg_h - reg_a) == 0
+                    res.goals.append(GoalEvent(minute, cid, pid, names.get(pid, "?"), None, bool(golden)))
+                    res.events.append({"minute": minute, "type": "goal", "team_id": cid, "player_id": pid,
+                                         "player2_id": None, "text": f"{minute:.0f}' ГОЛ (ручной ввод): {names.get(pid,'?')}"})
+                    minute += 18.0
+            conceded = away_goals if is_home else home_goals
+            if keeper_id and keeper_id in stats:
+                stats[keeper_id]["conceded"] += conceded; stats[keeper_id]["saves"] += saves
+                res.keeper_log.append((0.0, cid, keeper_id))
+        res.player_stats = stats
+        if overtime:
+            res.events.append({"minute": 4.0, "type": "overtime", "team_id": None, "player_id": None,
+                                 "player2_id": None, "text": "Основное время — ничья. Овертайм до золотого гола (ручной ввод)."})
+        res.events.sort(key=lambda e: e["minute"])
+        mid = self._persist_match(f["season_id"], fixture_id, res, "league", "regular", f["round"], lh, la)
+        self.c.commit()
+        return mid
+
+
+    # ---------- импорт истории ЗПЛР: сезоны 12 (завершён) и 13 (текущий момент) ----------
+    def _warn(self, source, line_no, message):
+        self.c.execute("INSERT INTO import_warnings(source_file,line_no,message) VALUES(?,?,?)", (source, line_no, message))
+
+    def _club_by_name(self, name):
+        from .history_import import resolve_club_name
+        n = resolve_club_name(name)
+        r = self.c.execute("SELECT id FROM clubs WHERE name=? AND deleted_at IS NULL", (n,)).fetchone()
+        if r: return r["id"]
+        r = self.c.execute("SELECT id FROM clubs WHERE name LIKE ? AND deleted_at IS NULL LIMIT 1", (f"%{n}%",)).fetchone()
+        return r["id"] if r else None
+
+    def _external_match(self, season_id, home_id, away_id, hg, ag, overtime, stage, rnd, lineups_h, lineups_a, stats_map, note=""):
+        from .simulator import MatchResult
+        res = MatchResult(home_id, away_id, hg, ag, hg - (1 if overtime and hg > ag else 0),
+                          ag - (1 if overtime and ag > hg else 0), bool(overtime),
+                          home_id if hg > ag else away_id)
+        res.player_stats = stats_map
+        res.keeper_log = [(0.0, home_id, lineups_h[0].id), (0.0, away_id, lineups_a[0].id)]
+        names = {p.id: p.name for p in lineups_h + lineups_a}
+        minute = 6.0
+        for pid, st in stats_map.items():
+            for _ in range(st.get("goals", 0)):
+                cid = next(p.club_id for p in lineups_h + lineups_a if p.id == pid)
+                res.events.append({"minute": minute, "type": "goal", "team_id": cid, "player_id": pid,
+                                     "player2_id": None, "text": f"{minute:.0f}' ГОЛ (исторический импорт): {names.get(pid,'?')}"})
+                minute += 15.0
+        return self._persist_match(season_id, None, res, "league" if stage == "regular" else "playoff", stage, rnd, lineups_h, lineups_a, external=True)
+
+    def import_history_12_13(self, text: str, source_name: str = "ЗПЛРвсяИстория.txt") -> dict:
+        """Импорт сезонов 12–13 из исторического файла. Идемпотентно (флаг в settings).
+        Ничего не выдумывает: отсутствующие в файле данные помечаются предупреждениями."""
+        from .history_import import (parse_final_tables_12, parse_playoff_results_12, clean_winner,
+                                     parse_divA_after28, parse_city_stats_table, resolve_club_name)
+        if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
+            return {"already": True}
+        league = self.c.execute("SELECT * FROM leagues WHERE kind='zplr' ORDER BY id LIMIT 1").fetchone() \
+            or self.c.execute("SELECT * FROM leagues WHERE name LIKE '%ЗПЛР%' ORDER BY id LIMIT 1").fetchone()
+        if league is None: raise ValueError("Лига ЗПЛР не найдена в базе")
+        lid = league["id"]; lines = text.splitlines(); summary = {"warnings": 0}
+        def warn(line_no, msg):
+            self._warn(source_name, line_no, msg); summary["warnings"] += 1
+
+        # --- сезон 12: завершён, итоговые таблицы + плей-офф ---
+        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=12", (lid,)).fetchone()
+        if s12 is None:
+            s12_id = self.create_season(lid, 12, "Сезон 12 (исторический импорт)")
+        else:
+            s12_id = s12["id"]
+        self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (s12_id,))
+        final12 = parse_final_tables_12(lines)
+        for row in final12:
+            cid = self._club_by_name(row["team"])
+            self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (s12_id, row["div_letter"], row["div_name"], cid, row["team"], row["played"], row["w"], row["wo"],
+                            row["po"], row["l"], row["gf"], row["ga"], row["points"], f"Строка {row['line']} файла; в файле отмечено: «Реал» — точные данные, остальные — реалистичная симуляция того чата"))
+        summary["season12_table_rows"] = len(final12)
+        if not final12:
+            warn(None, "Сезон 12: итоговые таблицы в файле не найдены")
+        entries = parse_playoff_results_12(lines)
+        stage_fmt = {"playin": "two_leg", "round16": "two_leg", "quarter": "two_leg", "semi": "best_of_3", "final": "single"}
+        by_stage = {}
+        for e in entries: by_stage.setdefault(e["stage"], []).append(e)
+        # финал одной строкой: «Манчестер Сити 2:1 Бавария» + чемпион
+        final_line = next((i for i, l in enumerate(lines) if "Чемпион ЗПЛР, сезон 12" in l), -1)
+        imported_po = 0
+        for stage, ents in by_stage.items():
+            for idx_i, e in enumerate(ents):
+                a_id, b_id = self._club_by_name(e["a"]), self._club_by_name(e["b"])
+                if not a_id or not b_id:
+                    warn(e["line"], f"Плей-офф сезона 12: клуб не найден ({e['a']} / {e['b']})"); continue
+                wname = resolve_club_name(clean_winner(e.get("winner_raw"), e["a"], e["b"]) or "")
+                winner_id = a_id if wname == resolve_club_name(e["a"]) else b_id if wname == resolve_club_name(e["b"]) else None
+                cur = self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,winner_id,format) VALUES(?,?,?,?,?,?,?)",
+                                     (s12_id, stage, idx_i, a_id, b_id, winner_id, stage_fmt[stage]))
+                tie_id = cur.lastrowid
+                for leg_i, (ga, gb) in enumerate(e["scores"], 1):
+                    home_id, away_id = (a_id, b_id) if leg_i % 2 == 1 else (b_id, a_id)
+                    hg, ag = (ga, gb) if leg_i % 2 == 1 else (gb, ga)
+                    lh, la = self.auto_lineup(home_id), self.auto_lineup(away_id)
+                    stats = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh + la}
+                    mid = self._external_match(s12_id, home_id, away_id, hg, ag, False, "playoff", 90 + leg_i, lh, la, stats)
+                    self.c.execute("INSERT INTO tie_matches(tie_id,match_id,leg_no) VALUES(?,?,?)", (tie_id, mid, leg_i))
+                    imported_po += 1
+        if final_line > 0:
+            city_id = self._club_by_name("Манчестер Сити"); bay_id = self._club_by_name("Бавария")
+            if city_id and bay_id:
+                cur = self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,winner_id,format) VALUES(?,?,?,?,?,?,?)",
+                                     (s12_id, "final", 0, city_id, bay_id, city_id, "single"))
+                tie_id = cur.lastrowid
+                lh, la = self.auto_lineup(city_id), self.auto_lineup(bay_id)
+                stats = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh + la}
+                mid = self._external_match(s12_id, city_id, bay_id, 2, 1, False, "playoff", 99, lh, la, stats)
+                self.c.execute("INSERT INTO tie_matches(tie_id,match_id,leg_no) VALUES(?,?,1)", (tie_id, mid))
+                imported_po += 1
+        summary["season12_playoff_matches"] = imported_po
+        warn(7043, "Сезон 12: в самом файле указано, что точные данные — только по «Реалу», остальные таблицы/результаты — реалистичная симуляция того чата. Импортировано как есть.")
+
+        # --- сезон 13: текущий момент после 28 туров, старт с 29-го ---
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (lid,)).fetchone()
+        if s13 is None:
+            s13_id = self.create_season(lid, 13, "Сезон 13 (текущий)")
+            self.build_calendar(s13_id, "conference")
+        else:
+            s13_id = s13["id"]
+            if not self.c.execute("SELECT 1 FROM fixtures WHERE season_id=? LIMIT 1", (s13_id,)).fetchone():
+                self.build_calendar(s13_id, "conference")
+        divA = parse_divA_after28(lines)
+        for row in divA:
+            cid = self._club_by_name(row["team"])
+            if cid:
+                self.c.execute("INSERT OR REPLACE INTO season_offsets(season_id,club_id,played,w,wo,po,l,gf,ga) VALUES(?,?,?,?,?,?,?,?,?)",
+                               (s13_id, cid, row["played"], row["w"], row["wo"], row["po"], row["l"], row["gf"], row["ga"]))
+                self.c.execute("INSERT INTO historical_tables(season_id,div_letter,div_name,club_id,club_name,played,w,wo,po,l,gf,ga,points,source_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (s13_id, "A", "Альбион", cid, row["team"], row["played"], row["w"], row["wo"], row["po"], row["l"], row["gf"], row["ga"], row["points"], f"Строка {row['line']} файла (после 28 туров)"))
+        summary["season13_divA_offsets"] = len(divA)
+        if not divA:
+            warn(None, "Сезон 13: таблица дивизиона A после 28 туров в файле не найдена")
+        warn(7851, "Сезон 13: в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
+        warn(None, "Сезоны 2–11: в предоставленном файле нет явных границ сезонов (есть старт сезона 1 и подробные туры без номеров сезонов, затем сразу сезон 12). Границы и итоги сезонов 7–11 из этого файла восстановить невозможно — ничего не выдумано. Если есть отдельные файлы таблиц по сезонам (в тексте упоминаются ZPLR_season12_tables_*.txt и т.п.), положите их в репозиторий — импортируем.")
+        # игроки «Сити» в сезоне 13 (состав из файла, incl. Ivan Ugly)
+        city_id = self._club_by_name("Манчестер Сити")
+        city_stats = parse_city_stats_table(lines)
+        role_by_name = {"Элдон Пирс": ("Вратарь", 1), "Брам Холлис": ("Полузащитник", 7),
+                        "Иван Ugly": ("Нападающий", 11), "Марко Дзанетти": ("Полузащитник", 10),
+                        "Киллиан Ферран": ("Полузащитник", 8), "Корри Вейн": ("Защитник", 5),
+                        "Рафаэль Дорн": ("Нападающий", 9), "Ренато Вальдес": ("Полузащитник", 20)}
+        city_players = {}
+        for st in city_stats:
+            full = st["name"]; parts = full.split()
+            last = parts[-1]; first = " ".join(parts[:-1])
+            pos, num = role_by_name.get(full, ("Полузащитник", 10))
+            ex = self.c.execute("SELECT id FROM players WHERE last_name=? AND first_name LIKE ? LIMIT 1", (last, f"{first[:3]}%")).fetchone()
+            if ex:
+                pid = ex["id"]
+                self.c.execute("UPDATE players SET club_id=?, position=?, number=? WHERE id=?", (city_id, pos, num, pid))
+            else:
+                base = 82 if last == "Ugly" else 76
+                attrs = {a: base for a in ATTRS}
+                if last == "Ugly":
+                    attrs.update({"shooting": 96, "accuracy": 93, "dribbling": 95, "speed": 92, "reaction": 94, "passing": 82, "defense": 38, "goalkeeping": 30, "stamina": 86})
+                if pos == "Вратарь":
+                    attrs.update({"goalkeeping": 88, "reaction": 88, "defense": 70, "shooting": 30})
+                cur = self.c.execute("INSERT INTO players(first_name,last_name,number,position,age,club_id,shooting,accuracy,passing,dribbling,speed,reaction,defense,goalkeeping,stamina) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                     (first, last, num, pos, 28 if last == "Ugly" else 25, city_id, *[attrs[a] for a in ATTRS]))
+                pid = cur.lastrowid
+            city_players[full] = pid
+            self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots) VALUES(?,?,?,?,?,?,?,?)",
+                           (s13_id, pid, st["matches"], st["goals"], st["assists"], st["saves"], st["conceded"], 0))
+        summary["season13_city_players"] = len(city_players)
+        # матчи «Сити» туров 27–28 как исторические (stage='historical', в офсеты уже входят — без дублей)
+        def city_player_pid(short):
+            for full, pid in city_players.items():
+                if short in full or full.split()[-1] == short: return pid
+            return None
+        detailed = [
+            # (тур, дом, гость, счёт, голы_хозяев_по_фамилии, голы_гостей, пасы_хозяев, пасы_гостей)
+            (27, "Манчестер Сити", "Брайтон", (5, 2), {"Ugly": 4, "Дзанетти": 1}, {}, {"Дзанетти": 3, "Ферран": 2}, {}),
+            (28, "Тоттенхэм", "Манчестер Сити", (2, 5), {}, {"Ugly": 5}, {}, {"Пирс": 2, "Вейн": 1}),
+        ]
+        for rnd, hname, aname, (hg, ag), hgl, agl, has, aas in detailed:
+            hid, aid = self._club_by_name(hname), self._club_by_name(aname)
+            fx = self.c.execute("SELECT * FROM fixtures WHERE season_id=? AND round=? AND ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?))",
+                                (s13_id, rnd, hid, aid, aid, hid)).fetchone()
+            if fx is None:
+                warn(None, f"Сезон 13 тур {rnd}: пара {hname}—{aname} из файла не совпала с календарём программы; сохранён исторический внешний матч.")
+                lh0 = self.auto_lineup(hid); la0 = self.auto_lineup(aid)
+                if hid == city_id or aid == city_id:
+                    comp = ["Дзанетти", "Ферран", "Ugly"] if rnd == 27 else ["Пирс", "Вейн", "Ugly"]
+                    views = {p.id: p for p in self.player_views(city_id)}
+                    by_last = {p.name.split()[-1]: p for p in views.values()}
+                    comp_views = [by_last[x] for x in comp if x in by_last]
+                    if hid == city_id: lh0 = comp_views
+                    else: la0 = comp_views
+                stats0 = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh0 + la0}
+                for fam, cnt in list(hgl.items()) + list(agl.items()):
+                    pid = city_player_pid(fam)
+                    if pid in stats0 and pid is not None: stats0[pid]["goals"] += cnt; stats0[pid]["shots"] += cnt
+                for fam, cnt in list(has.items()) + list(aas.items()):
+                    pid = city_player_pid(fam)
+                    if pid in stats0 and pid is not None: stats0[pid]["assists"] += cnt
+                self._external_match(s13_id, hid, aid, hg, ag, False, "historical", rnd, lh0, la0, stats0)
+                summary[f"season13_round{rnd}_imported"] = True
+                continue
+            if fx["home_id"] != hid:  # развернуть счёт под fixture
+                hg, ag = ag, hg
+                hgl, agl, has, aas = agl, hgl, aas, has
+            lh = self.auto_lineup(fx["home_id"]); la = self.auto_lineup(fx["away_id"])
+            # «Сити» — реальный состав из файла
+            if fx["home_id"] == city_id or fx["away_id"] == city_id:
+                comp = ["Дзанетти", "Ферран", "Ugly"] if rnd == 27 else ["Пирс", "Вейн", "Ugly"]
+                views = {p.id: p for p in self.player_views(city_id)}
+                by_last = {p.name.split()[-1]: p for p in views.values()}
+                comp_views = [by_last[s] for s in comp if s in by_last]
+                if fx["home_id"] == city_id: lh = comp_views
+                else: la = comp_views
+            stats = {p.id: {"goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0} for p in lh + la}
+            for fam, cnt in list(hgl.items()) + list(agl.items()):
+                pid = city_player_pid(fam)
+                if pid in stats and pid is not None: stats[pid]["goals"] += cnt; stats[pid]["shots"] += cnt
+            for fam, cnt in list(has.items()) + list(aas.items()):
+                pid = city_player_pid(fam)
+                if pid in stats and pid is not None: stats[pid]["assists"] += cnt
+            mid = self._external_match(s13_id, fx["home_id"], fx["away_id"], hg, ag, False, "historical", rnd, lh, la, stats)
+            self.c.execute("UPDATE fixtures SET match_id=? WHERE id=?", (mid, fx["id"]))
+            summary[f"season13_round{rnd}_imported"] = True
+        self.set_season_start_round(s13_id, 29)
+        if city_id: self.set_controlled_club(city_id)
+        summary["season13_start_round"] = 29
+        summary["controlled_club"] = "Манчестер Сити"
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('history_12_13_imported','1')")
+        self.c.commit()
+        return summary
 
     def integrity(self) -> str:
         return check_integrity(self.c)

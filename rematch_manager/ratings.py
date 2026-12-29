@@ -39,3 +39,8 @@ def develop(attrs: dict, growth: float = 1.0) -> dict:
         delta = growth * (1.5 if cur < 70 else 0.6 if cur < 88 else 0.1)
         out[a] = clamp_attr(cur + delta)
     return out
+
+def player_value(position: str, attrs: dict) -> int:
+    """Ориентировочная трансферная стоимость, $ (от итогового рейтинга)."""
+    ov = overall(position, attrs)
+    return int(max(10000, (ov - 35) * 14000))

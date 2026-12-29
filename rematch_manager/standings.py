@@ -24,6 +24,18 @@ def compute_table(conn, season_id: int, club_ids: list[int], stage: str = "regul
             elif m["overtime"]: r["po"] += 1; r["form"].append("ПО")
             else: r["l"] += 1; r["form"].append("П")
             r["points"] += points_for(won, bool(m["overtime"]))
+    # исторические офсеты (например, сезон 13 после 28 туров из файла ЗПЛР)
+    try:
+        offs = {r["club_id"]: r for r in conn.execute(
+            "SELECT * FROM season_offsets WHERE season_id=?", (season_id,))}
+    except Exception:
+        offs = {}
+    for cid, o in offs.items():
+        if cid in rows:
+            r = rows[cid]
+            for k in ("played", "w", "wo", "po", "l", "gf", "ga"):
+                r[k] += o[k]
+            r["points"] += o["w"] * 3 + o["wo"] * 2 + o["po"]
     out = list(rows.values())
     for r in out:
         r["gd"] = r["gf"] - r["ga"]
@@ -43,11 +55,31 @@ def player_season_stats(conn, season_id: int | None = None, only_regular: bool =
     args = []
     if season_id: q += " AND m.season_id=?"; args.append(season_id)
     if only_regular: q += " AND m.stage='regular'"
+    else: q += " AND m.stage!='historical'"  # исторические матчи уже учтены офсетами — без дублей
     q += " GROUP BY p.id ORDER BY goals DESC, assists DESC"
     rows = [dict(r) for r in conn.execute(q, args).fetchall()]
+    by_id = {r["id"]: r for r in rows}
+    if season_id:
+        try:
+            offs = conn.execute("SELECT * FROM player_stat_offsets WHERE season_id=?", (season_id,)).fetchall()
+        except Exception:
+            offs = []
+        for o in offs:
+            pid = o["player_id"]
+            if pid not in by_id:
+                pr = conn.execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
+                if not pr: continue
+                by_id[pid] = {"id": pid, "first_name": pr["first_name"], "last_name": pr["last_name"],
+                              "position": pr["position"], "club_id": pr["club_id"], "matches": 0,
+                              "goals": 0, "assists": 0, "saves": 0, "conceded": 0, "shots": 0, "ot_goals": 0}
+                rows.append(by_id[pid])
+            r = by_id[pid]
+            for k in ("matches", "goals", "assists", "saves", "conceded", "shots"):
+                r[k] += o[k]
     for r in rows:
         r["points_g_a"] = r["goals"] + r["assists"]
         r["name"] = (r["first_name"] + " " + r["last_name"]).strip()
+    rows.sort(key=lambda r: (-r["goals"], -r["assists"]))
     return rows
 
 def club_records(conn, season_id: int) -> dict:
