@@ -1,0 +1,186 @@
+"""Страницы: Клубы (редактор) и Составы (игроки, характеристики, тройка на матч)."""
+from __future__ import annotations
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QComboBox, QLineEdit, QSpinBox, QMessageBox, QCheckBox, QApplication)
+from PySide6.QtGui import QColor
+from .helpers import card, table_widget, fill_table, muted
+from .pages_main import head_label, _err
+from ..ratings import ATTRS, ATTR_LABELS_RU, POSITIONS, overall
+
+class ClubsPage(QWidget):
+    def __init__(self, ctx):
+        super().__init__(); self.ctx = ctx
+        lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        lay.addWidget(head_label("Клубы"))
+        self.table = table_widget(["Клуб", "Страна", "Конференция", "Дивизион", "Сила", "Цвет"])
+        self.table.itemSelectionChanged.connect(self._fill_editor)
+        c, l = card("Клубы лиги (удаление — мягкое: история матчей сохраняется)"); l.addWidget(self.table); lay.addWidget(c, 1)
+        c2, l2 = card("Редактор клуба")
+        grid = QHBoxLayout()
+        self.in_name = QLineEdit(); self.in_name.setPlaceholderText("Название")
+        self.in_country = QLineEdit(); self.in_country.setPlaceholderText("Страна")
+        self.in_conf = QComboBox(); self.in_div = QComboBox()
+        self.in_strength = QSpinBox(); self.in_strength.setRange(1, 100)
+        self.in_color = QLineEdit(); self.in_color.setPlaceholderText("#2563eb")
+        for w in (self.in_name, self.in_country, self.in_conf, self.in_div, self.in_strength, self.in_color): grid.addWidget(w)
+        l2.addLayout(grid)
+        row = QHBoxLayout()
+        b_save = QPushButton("Сохранить выбранный / создать новый", ); b_save.setObjectName("Primary"); b_save.clicked.connect(self.save)
+        b_del = QPushButton("Удалить клуб (мягко)"); b_del.setObjectName("Danger"); b_del.clicked.connect(self.delete)
+        b_new = QPushButton("Новый клуб (очистить форму)"); b_new.clicked.connect(self._clear)
+        for b in (b_save, b_del, b_new): row.addWidget(b)
+        row.addStretch(); l2.addLayout(row); lay.addWidget(c2)
+        self.selected_id = None
+        ctx.register_refresh(self.refresh)
+
+    def refresh(self):
+        conn = self.ctx.conn
+        confs = {r["id"]: r["name"] for r in conn.execute("SELECT * FROM conferences")}
+        divs = {r["id"]: r["name"] for r in conn.execute("SELECT * FROM divisions")}
+        self._confs, self._divs = confs, divs
+        self.in_conf.clear(); self.in_conf.addItem("— без конференции —", None)
+        for i, n in confs.items(): self.in_conf.addItem(n, i)
+        self.in_div.clear(); self.in_div.addItem("— без дивизиона —", None)
+        for i, n in divs.items(): self.in_div.addItem(n, i)
+        self._clubs = [dict(r) for r in conn.execute("SELECT * FROM clubs WHERE deleted_at IS NULL ORDER BY name")]
+        fill_table(self.table, [[c["name"], c["country"], confs.get(c["conference_id"], "—"), divs.get(c["division_id"], "—"), c["strength"], c["color"]] for c in self._clubs])
+
+    def _fill_editor(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows: return
+        c = self._clubs[rows[0].row()]; self.selected_id = c["id"]
+        self.in_name.setText(c["name"]); self.in_country.setText(c["country"])
+        self.in_strength.setValue(c["strength"]); self.in_color.setText(c["color"])
+        for i in range(self.in_conf.count()):
+            if self.in_conf.itemData(i) == c["conference_id"]: self.in_conf.setCurrentIndex(i)
+        for i in range(self.in_div.count()):
+            if self.in_div.itemData(i) == c["division_id"]: self.in_div.setCurrentIndex(i)
+
+    def _clear(self):
+        self.selected_id = None
+        for w in (self.in_name, self.in_country, self.in_color): w.clear()
+        self.in_strength.setValue(70)
+
+    def save(self):
+        name = self.in_name.text().strip()
+        if not name: return QMessageBox.warning(self, "Ошибка", "Укажите название клуба")
+        vals = (name, self.in_country.text().strip(), self.in_conf.currentData(), self.in_div.currentData(),
+                self.in_strength.value(), self.in_color.text().strip() or "#2563eb")
+        conn = self.ctx.conn
+        try:
+            if self.selected_id:
+                conn.execute("UPDATE clubs SET name=?,country=?,conference_id=?,division_id=?,strength=?,color=? WHERE id=?", vals + (self.selected_id,))
+            else:
+                conn.execute("INSERT INTO clubs(name,country,conference_id,division_id,strength,color) VALUES(?,?,?,?,?,?)", vals)
+            conn.commit()
+        except Exception as e: return _err(self, e)
+        self.ctx.changed()
+
+    def delete(self):
+        if not self.selected_id: return
+        if QMessageBox.question(self, "Удаление клуба", "Мягкое удаление: исторические результаты клуба СОХРАНЯТСЯ. Удалить?") != QMessageBox.Yes: return
+        self.ctx.conn.execute("UPDATE clubs SET active=0, deleted_at=datetime('now') WHERE id=?", (self.selected_id,))
+        self.ctx.conn.commit(); self._clear(); self.ctx.changed()
+
+class SquadsPage(QWidget):
+    def __init__(self, ctx):
+        super().__init__(); self.ctx = ctx
+        lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        lay.addWidget(head_label("Составы"))
+        row = QHBoxLayout()
+        self.club_combo = QComboBox(); self.club_combo.currentIndexChanged.connect(self.refresh)
+        row.addWidget(QLabel("Клуб:")); row.addWidget(self.club_combo); row.addStretch(); lay.addLayout(row)
+        self.table = table_widget(["Игрок", "№", "Позиция", "Рейтинг", "Доступен"])
+        self.table.itemSelectionChanged.connect(self._fill)
+        c, l = card("Игроки клуба"); l.addWidget(self.table); lay.addWidget(c, 1)
+        # редактор игрока
+        c2, l2 = card("Редактор игрока (характеристики 1–100)")
+        r1 = QHBoxLayout()
+        self.in_first = QLineEdit(); self.in_first.setPlaceholderText("Имя")
+        self.in_last = QLineEdit(); self.in_last.setPlaceholderText("Фамилия")
+        self.in_num = QSpinBox(); self.in_num.setRange(1, 99); self.in_num.setValue(10)
+        self.in_pos = QComboBox(); self.in_pos.addItems(POSITIONS)
+        self.in_age = QSpinBox(); self.in_age.setRange(15, 50); self.in_age.setValue(24)
+        self.chk_avail = QCheckBox("Доступен для матчей"); self.chk_avail.setChecked(True)
+        for w in (self.in_first, self.in_last, self.in_num, self.in_pos, self.in_age, self.chk_avail): r1.addWidget(w)
+        l2.addLayout(r1)
+        self.attr_spins = {}
+        r2 = QHBoxLayout()
+        for a in ATTRS:
+            sp = QSpinBox(); sp.setRange(1, 100); sp.setValue(60); sp.setToolTip(ATTR_LABELS_RU[a])
+            lab = QLabel(ATTR_LABELS_RU[a][:4] + "."); r2.addWidget(lab); r2.addWidget(sp); self.attr_spins[a] = sp
+        l2.addLayout(r2)
+        r3 = QHBoxLayout()
+        self.lbl_overall = QLabel("Рейтинг: —"); self.lbl_overall.setObjectName("Badge")
+        b_save = QPushButton("Сохранить игрока"); b_save.setObjectName("Primary"); b_save.clicked.connect(self.save_player)
+        b_new = QPushButton("Новый игрок"); b_new.clicked.connect(self._clear)
+        b_del = QPushButton("Удалить игрока"); b_del.setObjectName("Danger"); b_del.clicked.connect(self.delete_player)
+        self.transfer_combo = QComboBox()
+        b_tr = QPushButton("Перевести в клуб…"); b_tr.clicked.connect(self.transfer)
+        for w in (self.lbl_overall, b_save, b_new, b_del, self.transfer_combo, b_tr): r3.addWidget(w)
+        r3.addStretch(); l2.addLayout(r3); lay.addWidget(c2)
+        self.selected_id = None
+        ctx.register_refresh(self.refresh)
+
+    def _club_id(self): return self.club_combo.currentData()
+
+    def refresh(self):
+        cur = self._club_id()
+        self.club_combo.blockSignals(True); self.club_combo.clear()
+        self._clubs = [dict(r) for r in self.ctx.conn.execute("SELECT id,name FROM clubs WHERE deleted_at IS NULL ORDER BY name")]
+        for c in self._clubs: self.club_combo.addItem(c["name"], c["id"])
+        self.transfer_combo.clear()
+        for c in self._clubs: self.transfer_combo.addItem(c["name"], c["id"])
+        if cur:
+            for i in range(self.club_combo.count()):
+                if self.club_combo.itemData(i) == cur: self.club_combo.setCurrentIndex(i)
+        self.club_combo.blockSignals(False)
+        cid = self._club_id()
+        if not cid: return
+        self._players = self.ctx.svc.club_players(cid)
+        fill_table(self.table, [[p["name"], p["number"] or "—", p["position"], p["overall"], "Да" if p["available"] else "Нет"] for p in self._players])
+
+    def _fill(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows: return
+        p = self._players[rows[0].row()]; self.selected_id = p["id"]
+        self.in_first.setText(p["first_name"]); self.in_last.setText(p["last_name"])
+        self.in_num.setValue(p["number"] or 10); self.in_age.setValue(p["age"])
+        self.in_pos.setCurrentText(p["position"]); self.chk_avail.setChecked(bool(p["available"]))
+        for a in ATTRS: self.attr_spins[a].setValue(p[a])
+        self.lbl_overall.setText(f"Рейтинг: {overall(p['position'], {a: p[a] for a in ATTRS})}")
+
+    def _clear(self):
+        self.selected_id = None
+        for w in (self.in_first, self.in_last): w.clear()
+
+    def save_player(self):
+        cid = self._club_id()
+        if not cid: return QMessageBox.warning(self, "Ошибка", "Выберите клуб")
+        if not self.in_last.text().strip(): return QMessageBox.warning(self, "Ошибка", "Укажите фамилию игрока")
+        vals = (self.in_first.text().strip(), self.in_last.text().strip(), self.in_num.value(),
+                self.in_pos.currentText(), self.in_age.value(), cid, 1 if self.chk_avail.isChecked() else 0)
+        cols = [self.attr_spins[a].value() for a in ATTRS]
+        conn = self.ctx.conn
+        if self.selected_id:
+            conn.execute("UPDATE players SET first_name=?,last_name=?,number=?,position=?,age=?,club_id=?,available=?," +
+                         ",".join(f"{a}=?" for a in ATTRS) + " WHERE id=?", vals + tuple(cols) + (self.selected_id,))
+        else:
+            conn.execute("INSERT INTO players(first_name,last_name,number,position,age,club_id,available," +
+                         ",".join(ATTRS) + ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)".replace("?,?,?,?,?,?,?,?,?,?,?,?,?,?,?", ",".join("?" * 16)),
+                         vals + tuple(cols))
+        conn.commit(); self.ctx.changed()
+
+    def delete_player(self):
+        if not self.selected_id: return
+        self.ctx.conn.execute("DELETE FROM players WHERE id=?", (self.selected_id,)); self.ctx.conn.commit(); self._clear(); self.ctx.changed()
+
+    def transfer(self):
+        if not self.selected_id: return QMessageBox.warning(self, "Ошибка", "Выберите игрока")
+        to_club = self.transfer_combo.currentData(); frm = self._club_id()
+        if to_club == frm: return QMessageBox.warning(self, "Ошибка", "Игрок уже в этом клубе")
+        conn = self.ctx.conn
+        conn.execute("UPDATE players SET club_id=? WHERE id=?", (to_club, self.selected_id))
+        conn.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                     (self.selected_id, frm, to_club, self.ctx.season_id(), "Перевод через редактор составов"))
+        conn.commit(); self._clear(); self.ctx.changed()
