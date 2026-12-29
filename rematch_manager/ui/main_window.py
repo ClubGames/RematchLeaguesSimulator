@@ -65,6 +65,11 @@ class MainWindow(QMainWindow):
         if not self.svc.seasons(lid):
             sid = self.svc.create_season(lid, 1, "Сезон 1")
             self.svc.build_calendar(sid, "conference")
+        # история лиги (сезоны 6–7) вшита в программу и загружается сама при первом запуске
+        try:
+            self.svc.ensure_bundled_history()
+        except Exception:
+            pass
         self.setStyleSheet(QSS)
         root = QWidget(); self.setCentralWidget(root)
         lay = QHBoxLayout(root); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)

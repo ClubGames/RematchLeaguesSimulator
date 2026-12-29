@@ -103,3 +103,10 @@ def test_import_history_12_13(tmp_path):
     # далее пользователь продолжает с 29 тура — симулируется только он
     n = s.simulate_round(s13, 29, seed=1)
     assert n == 20
+
+def test_bundled_history_autoloads(tmp_path):
+    conn = connect(tmp_path / "auto.db"); lid = seed_zplr(conn); s = Service(conn)
+    assert s.ensure_bundled_history() is True
+    nums = [x["number"] for x in s.seasons(lid)]
+    assert 6 in nums and 7 in nums
+    assert s.ensure_bundled_history() is False  # повторно — no-op

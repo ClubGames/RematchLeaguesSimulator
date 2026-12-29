@@ -12,7 +12,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-pyinstaller --noconfirm --clean --windowed --onefile --name RematchLeagueManager --collect-all PySide6 main.py
+pyinstaller --noconfirm --clean --windowed --onefile --name RematchLeagueManager --collect-all PySide6 --add-data "rematch_manager/data/zplr_history.txt;rematch_manager/data" main.py
 echo.
 echo Готово: dist\RematchLeagueManager.exe
 echo Данные пользователя хранятся отдельно: %%LOCALAPPDATA%%\RematchLeagueManager\

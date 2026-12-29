@@ -59,7 +59,7 @@ class DashboardPage(QWidget):
         conn = self.ctx.conn
         rows = conn.execute("SELECT m.*, h.name hn, a.name an FROM matches m JOIN clubs h ON h.id=m.home_id JOIN clubs a ON a.id=m.away_id WHERE m.season_id=? ORDER BY m.id DESC LIMIT 15", (sid,)).fetchall()
         clubname = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM clubs")}
-        fill_table(self.last_table, [[f"{r['hn']} — {r['an']}", f"{r['home_goals']}:{r['away_goals']}" + (" ОТ" if r["overtime"] else ""), {"regular": "Чемпионат", "friendly": "Товарищеский", "playoff": "Плей-офф"}.get(r["stage"], r["stage"])] for r in rows])
+        fill_table(self.last_table, [[f"{r['hn']} — {r['an']}", f"{r['home_goals']}:{r['away_goals']}" + (" ОТ" if r["overtime"] else ""), {"regular": "Чемпионат", "friendly": "Товарищеский", "playoff": "Плей-офф", "historical": "Исторический"}.get(r["stage"], r["stage"])] for r in rows])
         stats = self.ctx.svc.player_stats(sid)[:10]
         fill_table(self.leaders_table, [[i+1, p["name"], clubname.get(p["club_id"], "?"), p["goals"], p["assists"], p["points_g_a"]] for i, p in enumerate(stats)])
         # мини-таблицы дивизионов: по одной строке-лидеру + вся таблица в разделе «Таблицы»

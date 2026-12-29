@@ -804,5 +804,35 @@ class Service:
         self.c.execute("DELETE FROM seasons WHERE id=?", (season_id,))
         self.c.commit()
 
+
+    def bundled_history_text(self) -> str | None:
+        """Текст исторического файла из ресурсов программы (exe) или репозитория (dev)."""
+        import sys as _sys
+        from pathlib import Path as _P
+        candidates = [_P(__file__).resolve().parent / "data" / "zplr_history.txt",
+                      _P(__file__).resolve().parent.parent / "ЗПЛРвсяИстория.txt"]
+        if getattr(_sys, "frozen", False):
+            candidates.insert(0, _P(getattr(_sys, "_MEIPASS", ".")) / "rematch_manager" / "data" / "zplr_history.txt")
+        for c in candidates:
+            if c.exists():
+                return c.read_text(encoding="utf-8", errors="ignore")
+        return None
+
+    def ensure_bundled_history(self) -> bool:
+        """Автозагрузка истории при первом запуске: сезоны 6–7 уже «вшиты» в программу,
+        пользователю ничего импортировать не нужно. Идемпотентно."""
+        if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
+            return False
+        text = self.bundled_history_text()
+        if not text:
+            return False
+        try:
+            self.import_history_12_13(text, "zplr_history.txt (вшита в программу)")
+            return True
+        except Exception as e:
+            self._warn("встроенная история", None, f"Автозагрузка истории не удалась: {e}")
+            self.c.commit()
+            return False
+
     def integrity(self) -> str:
         return check_integrity(self.c)
