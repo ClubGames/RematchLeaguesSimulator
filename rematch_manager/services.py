@@ -212,9 +212,11 @@ class Service:
                                (season_id, "round16", i, a, b, "two_leg"))
             self.c.commit(); return {"direct": direct, "playin": playin, "pairs": pairs}
         seeded = po.seed_bracket(tables)
+        league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
+        rules = self.league_rules(league_id)
         for i, (a, b) in enumerate(seeded["playin"]):
             self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,format) VALUES(?,?,?,?,?,?)",
-                           (season_id, "playin", i, a, b, "two_leg"))
+                           (season_id, "playin", i, a, b, rules["fmt_playin"]))
         self.c.commit()
         return seeded
 
@@ -275,12 +277,16 @@ class Service:
         if playin_winners and tables and not self.c.execute("SELECT 1 FROM playoff_ties WHERE season_id=? AND stage='round16'", (season_id,)).fetchone():
             direct = [t[0]["club_id"] for t in tables if t]
             pairs = po.make_round16(direct, playin_winners)
+            league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
+            r16fmt = self.league_rules(league_id)["fmt_round16"]
             for i, (a, b) in enumerate(pairs):
                 self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,format) VALUES(?,?,?,?,?,?)",
-                               (season_id, "round16", i, a, b, "two_leg")); created.append((a, b))
+                               (season_id, "round16", i, a, b, r16fmt)); created.append((a, b))
             self.c.commit()
         order = ["round16", "quarter", "semi", "final"]
-        fmts = {"round16": "two_leg", "quarter": "two_leg", "semi": "best_of_3", "final": "single"}
+        league_id = self.c.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()["league_id"]
+        rules = self.league_rules(league_id)
+        fmts = {"round16": rules["fmt_round16"], "quarter": rules["fmt_quarter"], "semi": rules["fmt_semi"], "final": rules["fmt_final"]}
         for cur, nxt in zip(order, order[1:]):
             winners = [r["winner_id"] for r in self.c.execute(
                 "SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage=? AND winner_id IS NOT NULL ORDER BY tie_index", (season_id, cur))]
@@ -512,8 +518,15 @@ class Service:
         Ничего не выдумывает: отсутствующие в файле данные помечаются предупреждениями."""
         from .history_import import (parse_final_tables_12, parse_playoff_results_12, clean_winner,
                                      parse_divA_after28, parse_city_stats_table, resolve_club_name)
+        # перенумеровка под историю пользователя: файл «сезон 12» -> программа сезон 6, файл «сезон 13» -> сезон 7 (текущий)
+        for old_n, new_n in ((12, 6), (13, 7)):
+            ex_old = self.c.execute("SELECT id FROM seasons WHERE number=?", (old_n,)).fetchone()
+            ex_new = self.c.execute("SELECT id FROM seasons WHERE number=?", (new_n,)).fetchone()
+            if ex_old and not ex_new:
+                self.c.execute("UPDATE seasons SET number=? WHERE id=?", (new_n, ex_old["id"]))
+        self.c.commit()
         if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
-            return {"already": True}
+            return {"already": True, "renumbered": "6/7"}
         league = self.c.execute("SELECT * FROM leagues WHERE kind='zplr' ORDER BY id LIMIT 1").fetchone() \
             or self.c.execute("SELECT * FROM leagues WHERE name LIKE '%ЗПЛР%' ORDER BY id LIMIT 1").fetchone()
         if league is None: raise ValueError("Лига ЗПЛР не найдена в базе")
@@ -522,9 +535,9 @@ class Service:
             self._warn(source_name, line_no, msg); summary["warnings"] += 1
 
         # --- сезон 12: завершён, итоговые таблицы + плей-офф ---
-        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=12", (lid,)).fetchone()
+        s12 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=6", (lid,)).fetchone()
         if s12 is None:
-            s12_id = self.create_season(lid, 12, "Сезон 12 (исторический импорт)")
+            s12_id = self.create_season(lid, 6, "Сезон 6 (исторический импорт; в файле — сезон 12)")
         else:
             s12_id = s12["id"]
         self.c.execute("UPDATE seasons SET status='finished' WHERE id=?", (s12_id,))
@@ -574,12 +587,12 @@ class Service:
                 self.c.execute("INSERT INTO tie_matches(tie_id,match_id,leg_no) VALUES(?,?,1)", (tie_id, mid))
                 imported_po += 1
         summary["season12_playoff_matches"] = imported_po
-        warn(7043, "Сезон 12: в самом файле указано, что точные данные — только по «Реалу», остальные таблицы/результаты — реалистичная симуляция того чата. Импортировано как есть.")
+        warn(7043, "Сезон 6 (в файле — сезон 12): в самом файле указано, что точные данные — только по «Реалу», остальные таблицы/результаты — реалистичная симуляция того чата. Импортировано как есть.")
 
         # --- сезон 13: текущий момент после 28 туров, старт с 29-го ---
-        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (lid,)).fetchone()
+        s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=7", (lid,)).fetchone()
         if s13 is None:
-            s13_id = self.create_season(lid, 13, "Сезон 13 (текущий)")
+            s13_id = self.create_season(lid, 7, "Сезон 7 (текущий; в файле — сезон 13)")
             self.build_calendar(s13_id, "conference")
         else:
             s13_id = s13["id"]
@@ -595,8 +608,8 @@ class Service:
                                (s13_id, "A", "Альбион", cid, row["team"], row["played"], row["w"], row["wo"], row["po"], row["l"], row["gf"], row["ga"], row["points"], f"Строка {row['line']} файла (после 28 туров)"))
         summary["season13_divA_offsets"] = len(divA)
         if not divA:
-            warn(None, "Сезон 13: таблица дивизиона A после 28 туров в файле не найдена")
-        warn(7851, "Сезон 13: в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
+            warn(None, "Сезон 7: таблица дивизиона A после 28 туров в файле не найдена")
+        warn(7851, "Сезон 7 (в файле — сезон 13): в файле есть только таблица дивизиона A после 28 туров и матчи «Сити» в турах 27–28. Таблицы B–H после 28 туров и результаты 1–26 туров в файле отсутствуют (в нём прямо указано: остальные результаты симулированы в другом чате) — не выдумано, помечено здесь. Дивизионы B–H в программе продолжат сезон 13 с 29-го тура с нуля по играм программы.")
         warn(None, "Сезоны 2–11: в предоставленном файле нет явных границ сезонов (есть старт сезона 1 и подробные туры без номеров сезонов, затем сразу сезон 12). Границы и итоги сезонов 7–11 из этого файла восстановить невозможно — ничего не выдумано. Если есть отдельные файлы таблиц по сезонам (в тексте упоминаются ZPLR_season12_tables_*.txt и т.п.), положите их в репозиторий — импортируем.")
         # игроки «Сити» в сезоне 13 (состав из файла, incl. Ivan Ugly)
         city_id = self._club_by_name("Манчестер Сити")
@@ -643,7 +656,7 @@ class Service:
             fx = self.c.execute("SELECT * FROM fixtures WHERE season_id=? AND round=? AND ((home_id=? AND away_id=?) OR (home_id=? AND away_id=?))",
                                 (s13_id, rnd, hid, aid, aid, hid)).fetchone()
             if fx is None:
-                warn(None, f"Сезон 13 тур {rnd}: пара {hname}—{aname} из файла не совпала с календарём программы; сохранён исторический внешний матч.")
+                warn(None, f"Сезон 7 тур {rnd}: пара {hname}—{aname} из файла не совпала с календарём программы; сохранён исторический внешний матч.")
                 lh0 = self.auto_lineup(hid); la0 = self.auto_lineup(aid)
                 if hid == city_id or aid == city_id:
                     comp = ["Дзанетти", "Ферран", "Ugly"] if rnd == 27 else ["Пирс", "Вейн", "Ugly"]
@@ -691,6 +704,104 @@ class Service:
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('history_12_13_imported','1')")
         self.c.commit()
         return summary
+
+
+    # ---------- подробный редактор лиги ----------
+    def update_league(self, league_id: int, name: str | None = None, fmt: str | None = None, kind: str | None = None):
+        if name is not None and not name.strip(): raise ValueError("Название лиги не может быть пустым")
+        if name is not None: self.c.execute("UPDATE leagues SET name=? WHERE id=?", (name.strip(), league_id))
+        if fmt is not None: self.c.execute("UPDATE leagues SET format=? WHERE id=?", (fmt, league_id))
+        if kind is not None: self.c.execute("UPDATE leagues SET kind=? WHERE id=?", (kind, league_id))
+        self.c.commit()
+
+    def league_setting(self, league_id: int, key: str, default=""):
+        r = self.c.execute("SELECT value FROM settings WHERE key=?", (f"league_{league_id}_{key}",)).fetchone()
+        return r["value"] if r else default
+
+    def set_league_setting(self, league_id: int, key: str, value: str):
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (f"league_{league_id}_{key}", str(value)))
+        self.c.commit()
+
+    def league_rules(self, league_id: int) -> dict:
+        return {
+            "pts_win": int(self.league_setting(league_id, "pts_win", "3") or 3),
+            "pts_owin": int(self.league_setting(league_id, "pts_owin", "2") or 2),
+            "pts_oloss": int(self.league_setting(league_id, "pts_oloss", "1") or 1),
+            "fmt_playin": self.league_setting(league_id, "fmt_playin", "two_leg"),
+            "fmt_round16": self.league_setting(league_id, "fmt_round16", "two_leg"),
+            "fmt_quarter": self.league_setting(league_id, "fmt_quarter", "two_leg"),
+            "fmt_semi": self.league_setting(league_id, "fmt_semi", "best_of_3"),
+            "fmt_final": self.league_setting(league_id, "fmt_final", "single"),
+        }
+
+    def add_conference(self, league_id: int, name: str) -> int:
+        cur = self.c.execute("INSERT INTO conferences(league_id,name) VALUES(?,?)", (league_id, name.strip()))
+        self.c.commit(); return cur.lastrowid
+
+    def rename_conference(self, conf_id: int, name: str):
+        self.c.execute("UPDATE conferences SET name=? WHERE id=?", (name.strip(), conf_id)); self.c.commit()
+
+    def delete_conference(self, conf_id: int):
+        """Конференцию можно удалить только пустой (без дивизионов и клубов) — иначе сначала
+        переместите дивизионы/клубы, чтобы не ломать структуру молча."""
+        if self.c.execute("SELECT COUNT(*) n FROM divisions WHERE conference_id=?", (conf_id,)).fetchone()["n"]:
+            raise ValueError("В конференции есть дивизионы — сначала переместите или удалите их")
+        if self.c.execute("SELECT COUNT(*) n FROM clubs WHERE conference_id=? AND deleted_at IS NULL", (conf_id,)).fetchone()["n"]:
+            raise ValueError("В конференции есть клубы — сначала переместите их (раздел «Клубы»)")
+        self.c.execute("DELETE FROM conferences WHERE id=?", (conf_id,)); self.c.commit()
+
+    def add_division(self, league_id: int, conference_id, name: str, letter: str = "") -> int:
+        cur = self.c.execute("INSERT INTO divisions(league_id,conference_id,name,letter) VALUES(?,?,?,?)",
+                             (league_id, conference_id, name.strip(), letter.strip()))
+        self.c.commit(); return cur.lastrowid
+
+    def rename_division(self, div_id: int, name: str, letter: str | None = None, conference_id="keep"):
+        self.c.execute("UPDATE divisions SET name=? WHERE id=?", (name.strip(), div_id))
+        if letter is not None: self.c.execute("UPDATE divisions SET letter=? WHERE id=?", (letter.strip(), div_id))
+        if conference_id != "keep": self.c.execute("UPDATE divisions SET conference_id=? WHERE id=?", (conference_id, div_id))
+        self.c.commit()
+
+    def delete_division(self, div_id: int):
+        if self.c.execute("SELECT COUNT(*) n FROM clubs WHERE division_id=? AND deleted_at IS NULL", (div_id,)).fetchone()["n"]:
+            raise ValueError("В дивизионе есть клубы — сначала переместите их (раздел «Клубы»)")
+        self.c.execute("DELETE FROM divisions WHERE id=?", (div_id,)); self.c.commit()
+
+    def move_club(self, club_id: int, conference_id, division_id):
+        """Перемещение клуба между дивизионами/конференциями. Исторические сезоны (finished)
+        не трогаем — снапшот club_seasons у них сохраняется; активный сезон обновляем."""
+        self.c.execute("UPDATE clubs SET conference_id=?, division_id=? WHERE id=?", (conference_id, division_id, club_id))
+        self.c.execute("UPDATE club_seasons SET conference_id=?, division_id=? WHERE club_id=? AND season_id IN (SELECT id FROM seasons WHERE status='active')",
+                       (conference_id, division_id, club_id))
+        self.c.commit()
+
+    def league_structure(self, league_id: int) -> list[dict]:
+        out = []
+        for conf in self.c.execute("SELECT * FROM conferences WHERE league_id=? ORDER BY name", (league_id,)):
+            divs = []
+            for d in self.c.execute("SELECT * FROM divisions WHERE conference_id=? ORDER BY letter", (conf["id"],)):
+                clubs = [dict(r) for r in self.c.execute("SELECT id,name FROM clubs WHERE division_id=? AND deleted_at IS NULL ORDER BY name", (d["id"],))]
+                divs.append({**dict(d), "clubs": clubs})
+            orphan = [dict(r) for r in self.c.execute("SELECT id,name FROM clubs WHERE conference_id=? AND division_id IS NULL AND deleted_at IS NULL ORDER BY name", (conf["id"],))]
+            out.append({**dict(conf), "divisions": divs, "clubs_no_division": orphan})
+        return out
+
+    def delete_season(self, season_id: int):
+        """Удаление сезона со всеми его матчами/календарём (только с явным подтверждением в UI).
+        Другие сезоны и история клубов не затрагиваются."""
+        for t in ("match_events", "player_match_stats", "lineups"):
+            self.c.execute(f"DELETE FROM {t} WHERE match_id IN (SELECT id FROM matches WHERE season_id=?)", (season_id,))
+        for t in ("tie_matches",):
+            self.c.execute(f"DELETE FROM {t} WHERE tie_id IN (SELECT id FROM playoff_ties WHERE season_id=?)", (season_id,))
+        self.c.execute("DELETE FROM playoff_ties WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM matches WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM fixtures WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM club_seasons WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM season_offsets WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM player_stat_offsets WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM historical_tables WHERE season_id=?", (season_id,))
+        self.c.execute("DELETE FROM settings WHERE key=?", (f"season_start_round_{season_id}",))
+        self.c.execute("DELETE FROM seasons WHERE id=?", (season_id,))
+        self.c.commit()
 
     def integrity(self) -> str:
         return check_integrity(self.c)

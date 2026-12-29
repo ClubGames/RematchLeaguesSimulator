@@ -82,10 +82,12 @@ def test_import_history_12_13(tmp_path):
     r = s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
     assert not r.get("already") and r["season12_table_rows"] == 40 and r["season13_start_round"] == 29
     seasons = {x["number"]: x for x in s.seasons(lid)}
-    assert seasons[12]["status"] == "finished" and seasons[13]["status"] == "active"
-    champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[12]["id"],)).fetchone()
+    # перенумеровка под историю пользователя: файл «сезон 12» -> 6, файл «сезон 13» (текущий) -> 7
+    assert seasons[6]["status"] == "finished" and seasons[7]["status"] == "active"
+    assert 12 not in seasons and 13 not in seasons
+    champ = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final'", (seasons[6]["id"],)).fetchone()
     assert conn.execute("SELECT name FROM clubs WHERE id=?", (champ[0],)).fetchone()[0] == "Манчестер Сити"
-    s13 = seasons[13]["id"]
+    s13 = seasons[7]["id"]
     assert s.season_start_round(s13) == 29 and s.next_round(s13) == 29
     divA = [t for n, t in s.division_tables(s13).items() if "A" in n][0]
     city = next(r for r in divA if r["club_id"] == s._club_by_name("Манчестер Сити"))

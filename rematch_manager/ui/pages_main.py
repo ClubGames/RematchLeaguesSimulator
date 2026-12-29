@@ -56,68 +56,301 @@ class DashboardPage(QWidget):
             c, l = card("Лидеры дивизионов"); l.addWidget(t); self.div_tables_holder.addWidget(c)
 
 class LeaguesPage(QWidget):
+    """Подробный редактор лиги: параметры, структура (конференции/дивизионы/клубы),
+    правила начисления очков и форматы плей-офф, управление сезонами."""
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
+        from PySide6.QtWidgets import QSpinBox as _SB
         lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
-        lay.addWidget(self._title("Лиги и сезоны"))
-        self.league_table = table_widget(["Лига", "Формат", "Тип"])
-        c, l = card("Существующие лиги"); l.addWidget(self.league_table); lay.addWidget(c)
-        # создание лиги
-        c2, l2 = card("Создать лигу")
-        row = QHBoxLayout()
+        lay.addWidget(head_label("Лиги — подробный редактор"))
+        # --- список лиг + параметры выбранной ---
+        self.league_table = table_widget(["Лига", "Формат календаря", "Тип"])
+        self.league_table.itemSelectionChanged.connect(self._on_league_row)
+        c, l = card("Лиги (выберите строку, чтобы редактировать лигу слева сверху)")
+        l.addWidget(self.league_table); lay.addWidget(c)
+        c2, l2 = card("Параметры лиги")
+        r = QHBoxLayout()
         self.in_name = QLineEdit(); self.in_name.setPlaceholderText("Название лиги")
         self.in_fmt = QComboBox(); self.in_fmt.addItems(["conference — конференции (ЗПЛР)", "single — одна таблица (ПЛР)", "division — только дивизионы"])
-        btn = QPushButton("Создать лигу", ); btn.setObjectName("Primary"); btn.clicked.connect(self.create_league)
-        row.addWidget(self.in_name); row.addWidget(self.in_fmt); row.addWidget(btn); l2.addLayout(row); lay.addWidget(c2)
-        # сезон + календарь
-        c3, l3 = card("Сезон и календарь (календарь поверх результатов не создаётся)")
-        row2 = QHBoxLayout()
-        self.in_num = QSpinBox(); self.in_num.setRange(1, 100); self.in_num.setValue(1)
+        self.in_kind = QLineEdit(); self.in_kind.setPlaceholderText("Тип (zplr/plr/custom)")
+        b_save = QPushButton("Сохранить параметры лиги"); b_save.setObjectName("Primary"); b_save.clicked.connect(self.save_league)
+        b_new = QPushButton("Создать новую лигу"); b_new.clicked.connect(self.create_league)
+        for w in (self.in_name, self.in_fmt, self.in_kind, b_save, b_new): r.addWidget(w)
+        l2.addLayout(r); lay.addWidget(c2)
+        # --- структура: конференции ---
+        c3, l3 = card("Конференции")
+        self.conf_table = table_widget(["Конференция", "Дивизионов", "Клубов"])
+        self.conf_table.itemSelectionChanged.connect(self._on_conf_row)
+        l3.addWidget(self.conf_table)
+        r3 = QHBoxLayout()
+        self.in_conf = QLineEdit(); self.in_conf.setPlaceholderText("Название конференции")
+        b_ac = QPushButton("＋ Добавить конференцию"); b_ac.clicked.connect(self.add_conf)
+        b_rc = QPushButton("Переименовать выбранную"); b_rc.clicked.connect(self.rename_conf)
+        b_dc = QPushButton("Удалить выбранную (только пустую)"); b_dc.setObjectName("Danger"); b_dc.clicked.connect(self.delete_conf)
+        for w in (self.in_conf, b_ac, b_rc, b_dc): r3.addWidget(w)
+        l3.addLayout(r3); lay.addWidget(c3)
+        # --- структура: дивизионы ---
+        c4, l4 = card("Дивизионы")
+        self.div_table = table_widget(["Дивизион", "Буква", "Конференция", "Клубов"])
+        self.div_table.itemSelectionChanged.connect(self._on_div_row)
+        l4.addWidget(self.div_table)
+        r4 = QHBoxLayout()
+        self.in_div = QLineEdit(); self.in_div.setPlaceholderText("Название дивизиона")
+        self.in_letter = QLineEdit(); self.in_letter.setFixedWidth(60); self.in_letter.setPlaceholderText("Буква")
+        self.in_divconf = QComboBox()
+        b_ad = QPushButton("＋ Добавить дивизион"); b_ad.clicked.connect(self.add_div)
+        b_rd = QPushButton("Сохранить выбранный дивизион"); b_rd.clicked.connect(self.rename_div)
+        b_dd = QPushButton("Удалить выбранный (только пустой)"); b_dd.setObjectName("Danger"); b_dd.clicked.connect(self.delete_div)
+        for w in (self.in_div, self.in_letter, self.in_divconf, b_ad, b_rd, b_dd): r4.addWidget(w)
+        l4.addLayout(r4); lay.addWidget(c4)
+        # --- перемещение клуба ---
+        c5, l5 = card("Переместить клуб между дивизионами")
+        r5 = QHBoxLayout()
+        self.move_club_combo = QComboBox(); self.move_div_combo = QComboBox()
+        b_mv = QPushButton("Переместить клуб"); b_mv.setObjectName("Primary"); b_mv.clicked.connect(self.move_club)
+        for w in (QLabel("Клуб:"), self.move_club_combo, QLabel("Новый дивизион:"), self.move_div_combo, b_mv): r5.addWidget(w)
+        r5.addStretch(); l5.addLayout(r5); lay.addWidget(c5)
+        # --- правила ---
+        c6, l6 = card("Правила лиги: очки и форматы плей-офф")
+        r6 = QHBoxLayout()
+        self.sp_w = _SB(); self.sp_w.setRange(0, 10)
+        self.sp_ow = _SB(); self.sp_ow.setRange(0, 10)
+        self.sp_ol = _SB(); self.sp_ol.setRange(0, 10)
+        for w in (QLabel("Победа (осн. время):"), self.sp_w, QLabel("Победа в ОТ:"), self.sp_ow, QLabel("Поражение в ОТ:"), self.sp_ol): r6.addWidget(w)
+        r6.addStretch(); l6.addLayout(r6)
+        r7 = QHBoxLayout()
+        self.fmt_combos = {}
+        for stage, label in (("playin", "Плей-ин"), ("round16", "1/8"), ("quarter", "1/4"), ("semi", "1/2"), ("final", "Финал")):
+            cb = QComboBox(); cb.addItems(["two_leg", "best_of_3", "single"])
+            r7.addWidget(QLabel(label + ":")); r7.addWidget(cb); self.fmt_combos[stage] = cb
+        b_rules = QPushButton("Сохранить правила лиги"); b_rules.setObjectName("Primary"); b_rules.clicked.connect(self.save_rules)
+        r7.addWidget(b_rules); l6.addLayout(r7); lay.addWidget(c6)
+        # --- сезоны ---
+        c7, l7 = card("Сезоны выбранной лиги (календарь поверх результатов не создаётся)")
+        self.season_table = table_widget(["№", "Сезон", "Статус", "Матчей сыграно", "Календарь"])
+        l7.addWidget(self.season_table)
+        r8 = QHBoxLayout()
+        self.in_num = _SB(); self.in_num.setRange(1, 100); self.in_num.setValue(1)
         self.in_sname = QLineEdit(); self.in_sname.setPlaceholderText("Название сезона (необязательно)")
-        btn2 = QPushButton("Создать сезон для выбранной лиги"); btn2.clicked.connect(self.create_season)
-        btn3 = QPushButton("Построить календарь сезона"); btn3.setObjectName("Primary"); btn3.clicked.connect(self.build_calendar)
-        btn4 = QPushButton("Завершить сезон"); btn4.clicked.connect(self.finish_season)
-        row2.addWidget(self.in_num); row2.addWidget(self.in_sname); row2.addWidget(btn2); row2.addWidget(btn3); row2.addWidget(btn4); l3.addLayout(row2); lay.addWidget(c3)
-        self.note = muted("ЗПЛР: 40 клубов, 2 конференции × 20, 38 туров, 760 матчей. ПЛР: формат single — 20 клубов, одна таблица, 38 туров.")
+        self.cal_fmt = QComboBox(); self.cal_fmt.addItems(["conference", "single", "division"])
+        self.start_round_spin = _SB(); self.start_round_spin.setRange(1, 100); self.start_round_spin.setValue(1)
+        b_s1 = QPushButton("Создать сезон"); b_s1.clicked.connect(self.create_season)
+        b_s2 = QPushButton("Построить календарь"); b_s2.setObjectName("Primary"); b_s2.clicked.connect(self.build_calendar)
+        b_s3 = QPushButton("Старт с тура №"); b_s3.clicked.connect(self.set_start_round)
+        b_s4 = QPushButton("Завершить сезон"); b_s4.clicked.connect(self.finish_season)
+        b_s5 = QPushButton("Удалить сезон…"); b_s5.setObjectName("Danger"); b_s5.clicked.connect(self.delete_season)
+        for w in (self.in_num, self.in_sname, b_s1, QLabel("Формат:"), self.cal_fmt, b_s2, self.start_round_spin, b_s3, b_s4, b_s5): r8.addWidget(w)
+        l7.addLayout(r8); lay.addWidget(c7)
+        self.note = muted("ЗПЛР: 40 клубов, 2 конференции × 20, 38 туров, 760 матчей. ПЛР: формат single — 20 клубов, одна таблица, 38 туров. Удаление конференции/дивизиона доступно только для пустых (без клубов).")
         lay.addWidget(self.note); lay.addStretch()
         ctx.register_refresh(self.refresh)
 
-    def _title(self, t):
-        l = QLabel(t); l.setObjectName("CardTitle"); l.setStyleSheet("font-size:22px"); return l
+    # ---------- helpers ----------
+    def _err2(self, e): _err(self, e)
+
+    def _selected_league_id(self):
+        return self.ctx.league_id()
+
+    def _conf_id(self):
+        rows = self.conf_table.selectionModel().selectedRows()
+        return self._confs[rows[0].row()]["id"] if rows and self._confs else None
+
+    def _div_id(self):
+        rows = self.div_table.selectionModel().selectedRows()
+        return self._divs[rows[0].row()]["id"] if rows and self._divs else None
+
+    def _season_id(self):
+        rows = self.season_table.selectionModel().selectedRows()
+        return self._seasons[rows[0].row()]["id"] if rows and self._seasons else self.ctx.season_id()
 
     def refresh(self):
+        conn = self.ctx.conn; lid = self._selected_league_id()
         fill_table(self.league_table, [[x["name"], x["format"], x["kind"]] for x in self.ctx.svc.leagues()])
+        if lid:
+            lg = next((x for x in self.ctx.svc.leagues() if x["id"] == lid), None)
+            if lg:
+                self.in_name.setText(lg["name"]); self.in_kind.setText(lg["kind"])
+                for i in range(self.in_fmt.count()):
+                    if self.in_fmt.itemText(i).startswith(lg["format"]): self.in_fmt.setCurrentIndex(i)
+            rules = self.ctx.svc.league_rules(lid)
+            self.sp_w.setValue(rules["pts_win"]); self.sp_ow.setValue(rules["pts_owin"]); self.sp_ol.setValue(rules["pts_oloss"])
+            for stage, cb in self.fmt_combos.items():
+                cb.setCurrentText(rules[f"fmt_{stage}"])
+        # структура
+        structure = self.ctx.svc.league_structure(lid) if lid else []
+        self._confs = structure; self._divs = []
+        conf_rows = []
+        for conf in structure:
+            nclubs = sum(len(d["clubs"]) for d in conf["divisions"]) + len(conf["clubs_no_division"])
+            conf_rows.append([conf["name"], len(conf["divisions"]), nclubs])
+            for d in conf["divisions"]:
+                d2 = dict(d); d2["_conf_name"] = conf["name"]; self._divs.append(d2)
+        fill_table(self.conf_table, conf_rows)
+        fill_table(self.div_table, [[d["name"], d["letter"], d["_conf_name"], len(d["clubs"])] for d in self._divs])
+        self.in_divconf.clear(); self.in_divconf.addItem("— без конференции —", None)
+        for conf in structure: self.in_divconf.addItem(conf["name"], conf["id"])
+        self.move_div_combo.clear()
+        for d in self._divs: self.move_div_combo.addItem(f"{d['letter']} — {d['name']}", d["id"])
+        self.move_club_combo.clear()
+        for cl in conn.execute("SELECT id,name FROM clubs WHERE deleted_at IS NULL ORDER BY name"):
+            self.move_club_combo.addItem(cl["name"], cl["id"])
+        # сезоны
+        self._seasons = self.ctx.svc.seasons(lid) if lid else []
+        srows = []
+        for sn in self._seasons:
+            played = conn.execute("SELECT COUNT(*) n FROM matches WHERE season_id=? AND stage='regular'", (sn["id"],)).fetchone()["n"]
+            fx = conn.execute("SELECT COUNT(*) n FROM fixtures WHERE season_id=?", (sn["id"],)).fetchone()["n"]
+            srows.append([sn["number"], sn["name"], sn["status"], played, fx])
+        fill_table(self.season_table, srows)
+
+    # ---------- лига ----------
+    def _on_league_row(self):
+        rows = self.league_table.selectionModel().selectedRows()
+        if not rows: return
+        leagues = self.ctx.svc.leagues()
+        lid = leagues[rows[0].row()]["id"]
+        for i in range(self.ctx.win.league_combo.count()):
+            if self.ctx.win.league_combo.itemData(i) == lid:
+                self.ctx.win.league_combo.setCurrentIndex(i); break
+        self.refresh()
+
+    def save_league(self):
+        lid = self._selected_league_id()
+        if not lid: return
+        try:
+            self.ctx.svc.update_league(lid, name=self.in_name.text(), fmt=self.in_fmt.currentText().split(" ")[0], kind=self.in_kind.text().strip())
+            self.ctx.reload_leagues()
+        except Exception as e: self._err2(e)
+        self.ctx.changed()
 
     def create_league(self):
         name = self.in_name.text().strip()
         if not name: return QMessageBox.warning(self, "Ошибка", "Укажите название лиги")
         fmt = self.in_fmt.currentText().split(" ")[0]
         try:
-            self.ctx.conn.execute("INSERT INTO leagues(name,format,kind) VALUES(?,?,?)", (name, fmt, "custom")); self.ctx.conn.commit()
-        except Exception as e: return _err(self, e)
+            self.ctx.conn.execute("INSERT INTO leagues(name,format,kind) VALUES(?,?,?)", (name, fmt, self.in_kind.text().strip() or "custom")); self.ctx.conn.commit()
+        except Exception as e: return self._err2(e)
         self.ctx.reload_leagues(); self.refresh()
 
-    def create_season(self):
-        lid = self.ctx.league_id()
-        if not lid: return QMessageBox.warning(self, "Ошибка", "Сначала выберите лигу слева вверху")
+    # ---------- конференции / дивизионы ----------
+    def _on_conf_row(self):
+        cid = self._conf_id()
+        if cid:
+            conf = next((c for c in self._confs if c["id"] == cid), None)
+            if conf: self.in_conf.setText(conf["name"])
+
+    def _on_div_row(self):
+        did = self._div_id()
+        if did:
+            d = next((x for x in self._divs if x["id"] == did), None)
+            if d:
+                self.in_div.setText(d["name"]); self.in_letter.setText(d["letter"])
+                for i in range(self.in_divconf.count()):
+                    if self.in_divconf.itemData(i) == d["conference_id"]: self.in_divconf.setCurrentIndex(i)
+
+    def add_conf(self):
+        lid = self._selected_league_id()
+        if not lid or not self.in_conf.text().strip(): return QMessageBox.warning(self, "Ошибка", "Выберите лигу и укажите название конференции")
+        try: self.ctx.svc.add_conference(lid, self.in_conf.text())
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def rename_conf(self):
+        cid = self._conf_id()
+        if not cid: return QMessageBox.warning(self, "Ошибка", "Выберите конференцию в таблице")
+        try: self.ctx.svc.rename_conference(cid, self.in_conf.text())
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def delete_conf(self):
+        cid = self._conf_id()
+        if not cid: return QMessageBox.warning(self, "Ошибка", "Выберите конференцию в таблице")
+        try: self.ctx.svc.delete_conference(cid)
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def add_div(self):
+        lid = self._selected_league_id()
+        if not lid or not self.in_div.text().strip(): return QMessageBox.warning(self, "Ошибка", "Выберите лигу и укажите название дивизиона")
+        try: self.ctx.svc.add_division(lid, self.in_divconf.currentData(), self.in_div.text(), self.in_letter.text())
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def rename_div(self):
+        did = self._div_id()
+        if not did: return QMessageBox.warning(self, "Ошибка", "Выберите дивизион в таблице")
+        try: self.ctx.svc.rename_division(did, self.in_div.text(), letter=self.in_letter.text(), conference_id=self.in_divconf.currentData())
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def delete_div(self):
+        did = self._div_id()
+        if not did: return QMessageBox.warning(self, "Ошибка", "Выберите дивизион в таблице")
+        try: self.ctx.svc.delete_division(did)
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    def move_club(self):
+        cid = self.move_club_combo.currentData(); did = self.move_div_combo.currentData()
+        if not cid or not did: return QMessageBox.warning(self, "Ошибка", "Выберите клуб и дивизион")
+        d = next((x for x in self._divs if x["id"] == did), None)
         try:
-            self.ctx.svc.create_season(lid, self.in_num.value(), self.in_sname.text().strip())
-        except Exception as e: return _err(self, e)
+            self.ctx.svc.move_club(cid, d["conference_id"] if d else None, did)
+            QMessageBox.information(self, "Готово", "Клуб перемещён (активный сезон обновлён, завершённые сезоны сохранены как были).")
+        except Exception as e: return self._err2(e)
+        self.ctx.changed()
+
+    # ---------- правила ----------
+    def save_rules(self):
+        lid = self._selected_league_id()
+        if not lid: return
+        s = self.ctx.svc
+        s.set_league_setting(lid, "pts_win", self.sp_w.value())
+        s.set_league_setting(lid, "pts_owin", self.sp_ow.value())
+        s.set_league_setting(lid, "pts_oloss", self.sp_ol.value())
+        for stage, cb in self.fmt_combos.items():
+            s.set_league_setting(lid, f"fmt_{stage}", cb.currentText())
+        QMessageBox.information(self, "Правила сохранены", "Очки и форматы плей-офф применяются к новым расчётам таблиц и новым парам плей-офф этой лиги.")
+        self.ctx.changed()
+
+    # ---------- сезоны ----------
+    def create_season(self):
+        lid = self._selected_league_id()
+        if not lid: return QMessageBox.warning(self, "Ошибка", "Сначала выберите лигу")
+        try: self.ctx.svc.create_season(lid, self.in_num.value(), self.in_sname.text().strip())
+        except Exception as e: return self._err2(e)
         self.ctx.reload_seasons(); self.ctx.changed()
 
     def build_calendar(self):
-        sid = self.ctx.season_id()
+        sid = self._season_id()
         if not sid: return
-        fmt = {"conference": "conference", "single": "single", "division": "division"}[self.ctx.league_format()]
         try:
-            n = self.ctx.svc.build_calendar(sid, fmt)
+            n = self.ctx.svc.build_calendar(sid, self.cal_fmt.currentText())
             QMessageBox.information(self, "Календарь", f"Создано матчей: {n}")
-        except Exception as e: _err(self, e)
+        except Exception as e: self._err2(e)
+        self.ctx.changed()
+
+    def set_start_round(self):
+        sid = self._season_id()
+        if not sid: return
+        self.ctx.svc.set_season_start_round(sid, self.start_round_spin.value())
+        QMessageBox.information(self, "Старт сезона", f"Симуляция начнётся с тура {self.start_round_spin.value()} (например, для продолжения импортированного сезона).")
         self.ctx.changed()
 
     def finish_season(self):
-        sid = self.ctx.season_id()
+        sid = self._season_id()
         if sid: self.ctx.svc.finish_season(sid); self.ctx.changed()
+
+    def delete_season(self):
+        sid = self._season_id()
+        if not sid: return
+        sn = next((x for x in self._seasons if x["id"] == sid), None)
+        if QMessageBox.question(self, "Удалить сезон?", f"Сезон {sn['number'] if sn else ''} и ВСЕ его матчи, календарь и плей-офф будут удалены безвозвратно. Продолжить?") != QMessageBox.Yes:
+            return
+        try: self.ctx.svc.delete_season(sid)
+        except Exception as e: return self._err2(e)
+        self.ctx.reload_seasons(); self.ctx.changed()
+
 
 class SettingsPage(QWidget):
     def __init__(self, ctx):

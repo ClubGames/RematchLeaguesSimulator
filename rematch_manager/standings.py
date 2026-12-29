@@ -3,11 +3,25 @@
 from __future__ import annotations
 from collections import defaultdict
 
-def points_for(won: bool, overtime: bool) -> int:
-    if won: return 2 if overtime else 3
-    return 1 if overtime else 0
+def points_for(won: bool, overtime: bool, pts=(3, 2, 1)) -> int:
+    if won: return pts[1] if overtime else pts[0]
+    return pts[2] if overtime else 0
+
+def league_points(conn, season_id: int) -> tuple:
+    """Настраиваемые очки лиги сезона: settings league_{id}_pts_win/_pts_owin/_pts_oloss (дефолт 3/2/1)."""
+    try:
+        r = conn.execute("SELECT league_id FROM seasons WHERE id=?", (season_id,)).fetchone()
+        if not r: return (3, 2, 1)
+        lid = r["league_id"]
+        def g(k, d):
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (f"league_{lid}_{k}",)).fetchone()
+            return int(row["value"]) if row else d
+        return (g("pts_win", 3), g("pts_owin", 2), g("pts_oloss", 1))
+    except Exception:
+        return (3, 2, 1)
 
 def compute_table(conn, season_id: int, club_ids: list[int], stage: str = "regular") -> list[dict]:
+    pts = league_points(conn, season_id)
     rows = {cid: {"club_id": cid, "played": 0, "w": 0, "wo": 0, "po": 0, "l": 0,
                   "gf": 0, "ga": 0, "points": 0, "form": []} for cid in club_ids}
     matches = conn.execute(
@@ -23,7 +37,7 @@ def compute_table(conn, season_id: int, club_ids: list[int], stage: str = "regul
             elif won: r["w"] += 1; r["form"].append("В")
             elif m["overtime"]: r["po"] += 1; r["form"].append("ПО")
             else: r["l"] += 1; r["form"].append("П")
-            r["points"] += points_for(won, bool(m["overtime"]))
+            r["points"] += points_for(won, bool(m["overtime"]), pts)
     # исторические офсеты (например, сезон 13 после 28 туров из файла ЗПЛР)
     try:
         offs = {r["club_id"]: r for r in conn.execute(
@@ -35,7 +49,7 @@ def compute_table(conn, season_id: int, club_ids: list[int], stage: str = "regul
             r = rows[cid]
             for k in ("played", "w", "wo", "po", "l", "gf", "ga"):
                 r[k] += o[k]
-            r["points"] += o["w"] * 3 + o["wo"] * 2 + o["po"]
+            r["points"] += o["w"] * pts[0] + o["wo"] * pts[1] + o["po"] * pts[2]
     out = list(rows.values())
     for r in out:
         r["gd"] = r["gf"] - r["ga"]
