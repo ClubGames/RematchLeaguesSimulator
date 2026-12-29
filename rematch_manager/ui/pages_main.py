@@ -29,6 +29,7 @@ class DashboardPage(QWidget):
         self.leaders_table.setColumnWidth(0, 44); self.leaders_table.setColumnWidth(2, 152)
         for _c in (3, 4, 5): self.leaders_table.setColumnWidth(_c, 46)
         _lh.setSectionResizeMode(1, _lh.ResizeMode.Stretch)  # «Игрок» — на всё оставшееся место
+        self.last_table.setMinimumHeight(140); self.leaders_table.setMinimumHeight(140)
         row = QHBoxLayout()
         c1, l1 = card("Последние результаты"); l1.addWidget(self.last_table); row.addWidget(c1, 3)
         c2, l2 = card("Лидеры статистики сезона"); l2.addWidget(self.leaders_table); row.addWidget(c2, 2)

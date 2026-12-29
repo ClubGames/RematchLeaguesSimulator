@@ -16,7 +16,7 @@ from .pages_universe import UniversePage
 NAV = [("Главная", DashboardPage), ("Лиги", LeaguesPage), ("Клубы", ClubsPage),
        ("Составы", SquadsPage), ("Календарь", CalendarPage), ("Симуляция матча", MatchSimPage),
        ("Симуляция сезона", SeasonSimPage), ("Турнирные таблицы", TablesPage),
-       ("Плей-офф", PlayoffsPage), ("Статистика", StatsPage), ("История", HistoryPage),
+       ("Плей-офф и ЛЧ", PlayoffsPage), ("Статистика", StatsPage), ("История", HistoryPage),
        ("Вселенная", UniversePage),
        ("Настройки", SettingsPage)]
 

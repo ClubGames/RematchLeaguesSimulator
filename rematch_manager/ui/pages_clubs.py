@@ -1,7 +1,7 @@
 """Страницы: Клубы (редактор) и Составы (игроки, характеристики, тройка на матч)."""
 from __future__ import annotations
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QLineEdit, QSpinBox, QMessageBox, QCheckBox, QApplication)
+    QComboBox, QLineEdit, QSpinBox, QMessageBox, QCheckBox, QApplication, QScrollArea)
 from PySide6.QtGui import QColor
 from .helpers import card, table_widget, fill_table, muted
 from .pages_main import head_label, _err
@@ -14,6 +14,7 @@ class ClubsPage(QWidget):
         lay.addWidget(head_label("Клубы"))
         self.table = table_widget(["Клуб", "Страна", "Конференция", "Дивизион", "Сила", "Престиж", "Бюджет $", "Цвет"])
         self.table.itemSelectionChanged.connect(self._fill_editor)
+        self.table.setMinimumHeight(180)
         c, l = card("Клубы лиги (удаление — мягкое: история матчей сохраняется)"); l.addWidget(self.table); lay.addWidget(c, 1)
         c2, l2 = card("Редактор клуба")
         grid = QHBoxLayout()
@@ -85,18 +86,19 @@ class ClubsPage(QWidget):
 class SquadsPage(QWidget):
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
-        lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        lay = QVBoxLayout(); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
         lay.addWidget(head_label("Составы"))
         row = QHBoxLayout()
         self.club_combo = QComboBox(); self.club_combo.currentIndexChanged.connect(self.refresh)
         row.addWidget(QLabel("Клуб:")); row.addWidget(self.club_combo); row.addStretch(); lay.addLayout(row)
         self.table = table_widget(["Игрок", "№", "Позиция", "Рейтинг", "Контракт", "Зарплата $", "Доступен"])
         self.table.itemSelectionChanged.connect(self._fill)
+        self.table.setMinimumHeight(240)
         c, l = card("Игроки клуба"); l.addWidget(self.table); lay.addWidget(c, 1)
         # травмированные выбранного клуба: для управляемого клуба ведёт пользователь, для остальных — авто
         c1b, l1b = card("Травмированные клуба")
         self.inj_table = table_widget(["Игрок", "Позиция", "Статус", "Осталось матчей", "Причина"])
-        self.inj_table.setMinimumHeight(84)
+        self.inj_table.setMinimumHeight(128)
         l1b.addWidget(self.inj_table)
         irow = QHBoxLayout()
         b_heal = QPushButton("Вылечить выбранного"); b_heal.clicked.connect(self._heal_injured)
@@ -141,7 +143,7 @@ class SquadsPage(QWidget):
         c3, l3 = card("Подписание свободных агентов (новые игроки)")
         l3.addWidget(muted("Сюда попадают только игроки без клуба. Подписание ≠ трансфер: выплаты клубу нет, только подписной бонус 10% стоимости; зарплата и срок контракта задаются в этой карточке. Новые игроки появляются на рынке сами по ходу сезона (после каждого тура) и в межсезонье."))
         self.free_table = table_widget(["Игрок", "Позиция", "Рейтинг", "Возраст", "Ожидаемая зарплата $/сезон"])
-        self.free_table.setMinimumHeight(84)
+        self.free_table.setMinimumHeight(170)
         l3.addWidget(self.free_table)
         frow = QHBoxLayout()
         self.sign_buyer_combo = QComboBox()
@@ -154,7 +156,7 @@ class SquadsPage(QWidget):
         c4, l4 = card("Обмены и трансферы между клубами")
         l4.addWidget(muted("Покупка: выбранный игрок уходит в клуб-покупатель за цену (деньги — клубу-продавцу). Обмен: выбранный здесь игрок меняется с выбранным в таблице состава выше игроком текущего клуба; доплата — по желанию. Цена 0 = авто по рейтингу игрока."))
         self.market_table = table_widget(["Игрок", "Клуб", "Позиция", "Рейтинг", "Цена $"])
-        self.market_table.setMinimumHeight(84)
+        self.market_table.setMinimumHeight(170)
         l4.addWidget(self.market_table)
         trow = QHBoxLayout()
         self.buyer_combo = QComboBox()
@@ -167,6 +169,10 @@ class SquadsPage(QWidget):
         l4.addLayout(trow)
         self.budget_label = muted("Бюджет управляемого клуба: —"); l4.addWidget(self.budget_label)
         lay.addWidget(c4)
+        # страница длинная (5 карточек): без прокрутки Qt сжимала главную таблицу состава в одну строку
+        _content = QWidget(); _content.setLayout(lay)
+        _scroll = QScrollArea(); _scroll.setWidgetResizable(True); _scroll.setWidget(_content)
+        _root = QVBoxLayout(self); _root.setContentsMargins(0, 0, 0, 0); _root.addWidget(_scroll)
         self.selected_id = None
         ctx.register_refresh(self.refresh)
 

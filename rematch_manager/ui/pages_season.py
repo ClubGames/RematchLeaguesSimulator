@@ -34,6 +34,9 @@ class CalendarPage(QWidget):
         b_goto = QPushButton("К ближайшему туру"); b_goto.clicked.connect(self.goto_next)
         for w in (b_prev, self.round_spin, b_next, b_sim, b_goto): left_row_add(row, w)
         row.addStretch(); left.addLayout(row)
+        self.lc_table = table_widget(["Матч ЛЧ", "Счёт", "Статус"])
+        self.lc_table.setMinimumHeight(118)
+        _lcc, _lcl = card("🏆 Лига чемпионов (ЛЧ) — этот турнир всегда сверху, а не внизу таблицы"); _lcl.addWidget(self.lc_table); left.addWidget(_lcc)
         self.table = table_widget(["Матч", "Счёт", "Статус"])
         c, l = card("Матчи тура (все лиги сезона: ЗПЛР + ПЛР + ЛЧ)"); l.addWidget(self.table); left.addWidget(c, 1)
         root.addLayout(left, 2)  # календарь уже, протокол матча шире — ввод удобнее
@@ -190,16 +193,32 @@ class CalendarPage(QWidget):
                 table_rows.append([f"{_lbl}: {names.get(r['home_id'],'?')} — {names.get(r['away_id'],'?')}",
                                    f"{r['hg']}:{r['ag']}" + (" ОТ" if r["ot"] else "") if r["hg"] is not None else "—",
                                    "Сыгран" if r["match_id"] else "Не сыгран"])
-        # пары плей-офф ЛЧ (fixtures у них нет — показываем информативно, играют со вкладки «Плей-офф»)
+        # пары плей-офф ЛЧ показываются отдельным блоком ЛЧ сверху календаря (lc_table заполняется ниже)
         _lc_sid = joint.get("champions")
-        if _lc_sid:
-            for t in self.ctx.svc.playoff_ties(_lc_sid):
-                _legs = self.ctx.conn.execute("SELECT COUNT(*) n FROM tie_matches WHERE tie_id=?", (t["id"],)).fetchone()["n"]
-                _status = (f"Победитель: {names.get(t['winner_id'],'?')}" if t["winner_id"]
-                           else ("Идёт" if _legs else "Не сыгран"))
-                table_rows.append([f"ЛЧ · {STAGE_RU.get(t['stage'], t['stage'])}: {names.get(t['team_a'],'?')} — {names.get(t['team_b'],'?')}",
-                                   "—", _status])
         fill_table(self.table, table_rows)
+        # отдельный блок ЛЧ: пары плей-офф и групповые матчи ЛЧ видны сразу, а не строками внизу общей таблицы
+        _lc_rows = []
+        if not _lc_sid:
+            _lc_rows.append(["Сезона ЛЧ с этим номером нет — ЛЧ создаётся при общем старте сезона («Симуляция сезона»)", "", ""])
+        else:
+            _lc_ties = self.ctx.svc.playoff_ties(_lc_sid)
+            for _t in _lc_ties:
+                _t_scores = self.ctx.svc.tie_scores(_t["id"])
+                _t_txt = ", ".join(f"{_a}:{_b}" for _a, _b in _t_scores) or "—"
+                if _t_scores:
+                    _t_txt += f" (сумма {sum(_a for _a, _ in _t_scores)}:{sum(_b for _, _b in _t_scores)})"
+                _t_st = f"Победитель: {names.get(_t['winner_id'], '?')}" if _t["winner_id"] else ("Идёт" if _t_scores else "Не сыгран")
+                _lc_rows.append([f"ЛЧ · {STAGE_RU.get(_t['stage'], _t['stage'])}: {names.get(_t['team_a'], '?')} — {names.get(_t['team_b'], '?')}", _t_txt, _t_st])
+            if not _lc_ties:
+                for _r in self.ctx.conn.execute(
+                        "SELECT f.*, m.home_goals hg, m.away_goals ag, m.overtime ot FROM fixtures f LEFT JOIN matches m ON m.id=f.match_id "
+                        "WHERE f.season_id=? AND f.round=? ORDER BY f.home_id", (_lc_sid, rnd)):
+                    _lc_rows.append([f"ЛЧ · Тур {rnd}: {names.get(_r['home_id'], '?')} — {names.get(_r['away_id'], '?')}",
+                                     f"{_r['hg']}:{_r['ag']}" + (" ОТ" if _r["ot"] else "") if _r["hg"] is not None else "—",
+                                     "Сыгран" if _r["match_id"] else "Не сыгран"])
+                if not _lc_rows:
+                    _lc_rows.append(["В этом туре матчей ЛЧ нет; группы ЛЧ появятся после квалификации — страница «Плей-офф и ЛЧ»", "", ""])
+        fill_table(self.lc_table, _lc_rows)
         controlled = self.ctx.svc.controlled_club_id()
         prev_fid = self.fx_combo.currentData()
         self.fx_combo.blockSignals(True); self.fx_combo.clear()
@@ -758,20 +777,41 @@ class PlayoffsPage(QWidget):
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
         lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
-        lay.addWidget(head_label("Плей-ин и плей-офф — сетка"))
+        lay.addWidget(head_label("Плей-ин, плей-офф и Лига чемпионов"))
         self.view = QPlainTextEdit(); self.view.setReadOnly(True)
-        c, l = card("Пары, результаты, суммарный счёт и победители"); l.addWidget(self.view); lay.addWidget(c, 1)
+        self.lc_view = QPlainTextEdit(); self.lc_view.setReadOnly(True)
+        _lcc, _lcl = card("🏆 Лига чемпионов (ЛЧ) — сезон того же номера: пары, группы и кнопки игры здесь же"); _lcl.addWidget(self.lc_view); lay.addWidget(_lcc, 1)
+        c, l = card("Пары, результаты, суммарный счёт и победители (выбранная лига)"); l.addWidget(self.view); lay.addWidget(c, 2)
         row = QHBoxLayout()
-        b1 = QPushButton("Сыграть следующий матч каждой незавершённой пары"); b1.setObjectName("Primary"); b1.clicked.connect(self.step_all)
-        b2 = QPushButton("Обновить/продвинуть сетку"); b2.clicked.connect(lambda: (self.ctx.svc.advance_playoffs(self.ctx.season_id()), self.ctx.changed()))
+        b1 = QPushButton("Сыграть следующий матч каждой незавершённой пары (выбранная лига)"); b1.setObjectName("Primary"); b1.clicked.connect(self.step_all)
+        b2 = QPushButton("Обновить/продвинуть сетку (выбранная лига)"); b2.clicked.connect(lambda: self._advance_sid(self.ctx.season_id()))
         for w in (b1, b2): row.addWidget(w)
         row.addStretch(); lay.addLayout(row)
+        row2 = QHBoxLayout()
+        self.b_lc_step = QPushButton("Сыграть следующий матч каждой незавершённой пары ЛЧ"); self.b_lc_step.setObjectName("Primary"); self.b_lc_step.clicked.connect(self.step_lc)
+        self.b_lc_adv = QPushButton("Обновить/продвинуть сетку ЛЧ"); self.b_lc_adv.clicked.connect(lambda: self._advance_sid(self._lc_season_id()))
+        for w in (self.b_lc_step, self.b_lc_adv): row2.addWidget(w)
+        row2.addStretch(); lay.addLayout(row2)
         ctx.register_refresh(self.refresh)
 
     def refresh(self):
         sid = self.ctx.season_id()
         if not sid: return
         names = {r["id"]: r["name"] for r in self.ctx.conn.execute("SELECT id,name FROM clubs")}
+        from ..playoffs import STAGE_RU
+        lines = self._ties_lines(sid, names)
+        _lc_sid = self._lc_season_id()
+        self.b_lc_step.setEnabled(bool(_lc_sid) and _lc_sid != sid)
+        self.b_lc_adv.setEnabled(bool(_lc_sid) and _lc_sid != sid)
+        if _lc_sid and _lc_sid != sid:
+            self.lc_view.setPlainText("\n".join(self._ties_lines(_lc_sid, names)) or self._lc_participants_text(_lc_sid, names))
+        elif _lc_sid:
+            self.lc_view.setPlainText("Выбран сейчас сам сезон Лиги чемпионов: её пары показаны в блоке ниже. Отдельные кнопки ЛЧ здесь не нужны.")
+        else:
+            self.lc_view.setPlainText("Сезона Лиги чемпионов с этим номером ещё нет. ЛЧ создаётся при общем старте сезона на странице «Симуляция сезона» (ЗПЛР + ПЛР + ЛЧ одновременно).")
+        self.view.setPlainText("\n".join(lines) or "Плей-офф ещё не построен. Завершите регулярный чемпионат и нажмите «Построить плей-ин» на вкладке «Симуляция сезона».")
+
+    def _ties_lines(self, sid, names):
         from ..playoffs import STAGE_RU
         lines = []
         for stage in ("qualifying", "playin", "round16", "quarter", "semi", "final"):
@@ -786,10 +826,45 @@ class PlayoffsPage(QWidget):
                 lines.append(f"{names.get(tie['team_a'],'?')} — {names.get(tie['team_b'],'?')}  [{txt_scores}]  сумма {total_a}:{total_b}{winner}")
         champ_row = self.ctx.conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final' AND winner_id IS NOT NULL", (sid,)).fetchone()
         if champ_row: lines.append(f"\n🏆 Чемпион сезона: {names.get(champ_row['winner_id'], '?')}")
-        self.view.setPlainText("\n".join(lines) or "Плей-офф ещё не построен. Завершите регулярный чемпионат и нажмите «Построить плей-ин» на вкладке «Симуляция сезона».")
+        return lines
 
-    def step_all(self):
+    def _lc_season_id(self):
+        """Сезон Лиги чемпионов с тем же номером, что у выбранного сезона (ЛЧ не теряется
+        при выбранной лиге ЗПЛР или ПЛР)."""
         sid = self.ctx.season_id()
+        if not sid: return None
+        row = self.ctx.conn.execute("SELECT number FROM seasons WHERE id=?", (sid,)).fetchone()
+        if not row: return None
+        lc = self.ctx.conn.execute("SELECT id FROM leagues WHERE kind='champions'").fetchone()
+        if not lc: return None
+        r = self.ctx.conn.execute("SELECT id FROM seasons WHERE league_id=? AND number=?", (lc["id"], row["number"])).fetchone()
+        return r["id"] if r else None
+
+    def _lc_participants_text(self, lc_sid, names):
+        rows = self.ctx.conn.execute(
+            "SELECT c.name nm, d.letter lt FROM club_seasons cs JOIN clubs c ON c.id=cs.club_id "
+            "LEFT JOIN divisions d ON d.id=cs.division_id WHERE cs.season_id=? ORDER BY d.letter, c.name", (lc_sid,)).fetchall()
+        if not rows:
+            return "Сезон ЛЧ создан, но участников пока нет."
+        if any(r["lt"] for r in rows):
+            out = []; cur = None
+            for r in rows:
+                if r["lt"] != cur:
+                    cur = r["lt"]; out.append(f"\nГруппа {cur or '—'}:")
+                out.append(f"  {r['nm']}")
+            return ("Группы Лиги чемпионов:" + "\n".join(out) +
+                    "\n\nКалендарь группового этапа — в разделе «Календарь» (блок ЛЧ сверху).")
+        return ("Квалификация ЛЧ ещё не завершена — группы появятся после пар квалификации (кнопки ЛЧ на этой странице).\nУчастники ЛЧ: " +
+                ", ".join(r["nm"] for r in rows))
+
+    def _advance_sid(self, sid):
+        if not sid: return
+        try:
+            self.ctx.svc.advance_playoffs(sid)
+        except Exception as e: _err(self, e)
+        self.ctx.changed()
+
+    def _step_sid(self, sid):
         if not sid: return
         rng = random.Random()
         try:
@@ -803,6 +878,12 @@ class PlayoffsPage(QWidget):
             self.ctx.svc.advance_playoffs(sid)
         except Exception as e: _err(self, e)
         self.ctx.changed()
+
+    def step_all(self):
+        self._step_sid(self.ctx.season_id())
+
+    def step_lc(self):
+        self._step_sid(self._lc_season_id())
 
 class StatsPage(QWidget):
     def __init__(self, ctx):

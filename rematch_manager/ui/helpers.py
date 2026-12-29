@@ -17,21 +17,31 @@ def table_widget(headers: list[str]) -> QTableWidget:
     hdr = t.horizontalHeader()
     hdr.setStretchLastSection(False)
     wide = {"Команда", "Клуб", "Игрок", "Матч", "Дивизион", "Лига", "Лидер", "Рекорд", "Значение", "Название", "Матчей сыграно"}
-    widths = {"Формат календаря": 175, "Дивизионов": 105, "Клубов": 105, "Календарь": 95, "Чемпион": 170, "Тип": 130, "Счёт": 90, "Голы": 70, "Пасы": 70, "Сейвы": 80, "Пропущено": 110}
+    widths = {"Формат календаря": 175, "Дивизионов": 105, "Клубов": 105, "Календарь": 95, "Чемпион": 170, "Тип": 130, "Счёт": 90, "Голы": 70, "Пасы": 70, "Сейвы": 80, "Пропущено": 110,
+              "Цена $": 125, "Зарплата $": 118, "Ожидаемая зарплата $/сезон": 235, "Бюджет $": 122}
     _stretch_col = None
+    hdr.setMinimumSectionSize(40)
     for c, h in enumerate(headers):
-        hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive)
+        # длинные заголовки («Зарплата $», «Осталось матчей», «Ожидаемая зарплата $/сезон») раньше
+        # резались фиксированными 68px: узкие колонки теперь подгоняются под содержимое и заголовок
         if h in widths:
-            t.setColumnWidth(c, widths[h])
+            hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive); t.setColumnWidth(c, widths[h])
         elif h in wide:
+            if _stretch_col is None:
+                hdr.setSectionResizeMode(c, hdr.ResizeMode.Stretch); _stretch_col = c
+            else:
+                hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive)
             t.setColumnWidth(c, 330)
-            if _stretch_col is None: _stretch_col = c
-        elif h in ("Форма", "Тип", "Статус", "Позиция", "Страна", "Конференция"): t.setColumnWidth(c, 150)
-        elif h in ("Забито", "Пропущено"): t.setColumnWidth(c, 110)
-        elif h in ("Счёт",): t.setColumnWidth(c, 90)
-        else: t.setColumnWidth(c, 68)
-    if _stretch_col is not None:
-        hdr.setSectionResizeMode(_stretch_col, hdr.ResizeMode.Stretch)
+        elif h in ("Форма", "Тип", "Статус", "Позиция", "Страна", "Конференция"):
+            hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive); t.setColumnWidth(c, 150)
+        elif h in ("Забито", "Пропущено"):
+            hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive); t.setColumnWidth(c, 110)
+        else:
+            # ширина — по заголовку: детерминированно и без конфликта Stretch+ResizeToContents,
+            # от которого первая колонка распирала таблицу шире окна
+            hdr.setSectionResizeMode(c, hdr.ResizeMode.Interactive)
+            _hw = hdr.fontMetrics().horizontalAdvance(h) + 28
+            t.setColumnWidth(c, max(48, min(280, _hw)))
     t.setAlternatingRowColors(True)
     t.verticalHeader().setVisible(False)
     t.setEditTriggers(QTableWidget.NoEditTriggers)
