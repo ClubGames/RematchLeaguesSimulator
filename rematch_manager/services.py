@@ -1502,8 +1502,13 @@ class Service:
         if league is None: raise ValueError("Лига ЗПЛР не найдена в базе")
         s13 = self.c.execute("SELECT id FROM seasons WHERE league_id=? AND number=13", (league["id"],)).fetchone()
         if s13 is None:
-            self._warn(source_name, None, "Сезон 13 не найден в базе — файлы S13 не применены.")
-            self.c.commit()
+            # При первичной загрузке сезон 13 может ещё не существовать (порядок миграций внутри
+            # ensure_bundled_history): файлы применятся следующим вызовом сразу после создания
+            # сезона — в этом случае не шумим. Предупреждение — только для уже загруженной базы,
+            # где отсутствие сезона 13 означало бы реальную проблему.
+            if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
+                self._warn(source_name, None, "Сезон 13 не найден в базе — файлы S13 не применены.")
+                self.c.commit()
             return {"missing_season": True}
         sid = s13["id"]
         summary = {"standings": 0, "players": 0, "matches": 0, "skipped": 0}
@@ -1549,7 +1554,9 @@ class Service:
                     import zlib as _zl
                     from .seed import _attrs as _seed_attrs
                     _pr = self.c.execute("SELECT position FROM players WHERE id=?", (pid,)).fetchone()
-                    _at = _seed_attrs(random.Random(_zl.crc32(f"rating:{pid}".encode("utf-8"))), _pr["position"], int(p["rating"]))
+                    _at = self._shift_attrs_to_overall(_pr["position"],
+                                                       _seed_attrs(random.Random(_zl.crc32(f"rating:{pid}".encode("utf-8"))), _pr["position"], int(p["rating"])),
+                                                       int(p["rating"]))
                     self.c.execute("UPDATE players SET " + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
                                    [_at[a] for a in ATTRS] + [pid])
                 self.c.execute("INSERT OR REPLACE INTO player_stat_offsets(season_id,player_id,matches,goals,assists,saves,conceded,shots)"
@@ -1666,6 +1673,26 @@ class Service:
 
     def _overall_of(self, p: dict) -> int:
         return overall(p["position"], {a: p[a] for a in ATTRS})
+
+    def _shift_attrs_to_overall(self, position: str, attrs: dict, target_ovr) -> dict:
+        """Равномерно сдвигает все атрибуты, чтобы общий рейтинг игрока совпал с целевым
+        OVR из файла (±0.5): веса позиции в сумме дают 1, поэтому сдвиг всех атрибутов
+        на delta сдвигает рейтинг ровно на delta (пока атрибуты не упрутся в границы)."""
+        if not target_ovr:
+            return dict(attrs)
+        from .ratings import clamp_attr as _clamp
+        a = dict(attrs)
+        for _ in range(5):
+            delta = float(target_ovr) - overall(position, a)
+            if abs(delta) < 0.45:
+                break
+            step = int(round(delta))
+            if step == 0:
+                step = 1 if delta > 0 else -1
+            for k in ATTRS:
+                if k in a:
+                    a[k] = _clamp(a[k] + step)
+        return a
 
     def ai_enabled(self) -> bool:
         r = self.c.execute("SELECT value FROM settings WHERE key='ai_enabled'").fetchone()
@@ -2264,7 +2291,7 @@ class Service:
             return _seed_attrs(random.Random(_zl.crc32(f"ovr:{club_raw}:{rec['name']}:{rec['ovr']}".encode("utf-8"))),
                                rec["position"], rec["ovr"])
         def _insert_player(cid, club_raw, rec):
-            attrs = _attrs_for(club_raw, rec)
+            attrs = self._shift_attrs_to_overall(rec["position"], _attrs_for(club_raw, rec), rec["ovr"])
             num = (self.c.execute("SELECT COALESCE(MAX(number),0) m FROM players WHERE club_id=?", (cid,)).fetchone()["m"] or 0) + 1
             return self.c.execute(
                 "INSERT INTO players(first_name,last_name,number,position,age,club_id,"
@@ -2330,13 +2357,17 @@ class Service:
                             self.c.execute("UPDATE players SET club_id=? WHERE id=?", (cid, pid))
                 # однофамилец из нескольких клубов файла без игрока в этом клубе — создаём отдельного
                 if pid:
+                    _cur = self.c.execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
+                    _at = self._shift_attrs_to_overall(rec["position"], {a: _cur[a] for a in ATTRS}, rec["ovr"])
                     self.c.execute("UPDATE players SET position=?, age=?, available=?, contract_years=?, salary=?,"
-                                   " on_loan=?, is_ltir=?, injury_matches=?, injury_text=? WHERE id=?",
+                                   " on_loan=?, is_ltir=?, injury_matches=?, injury_text=?, "
+                                   + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
                                    (rec["position"], rec["age"], 0 if rec.get("is_ltir") else 1,
                                     rec.get("contract_years", 0), rec.get("salary", 0),
                                     rec.get("on_loan", 0), rec.get("is_ltir", 0),
                                     -1 if rec.get("is_ltir") else 0,
-                                    "Долговременная травма (LTIR)" if rec.get("is_ltir") else "", pid))
+                                    "Долговременная травма (LTIR)" if rec.get("is_ltir") else "",
+                                    *[_at[a] for a in ATTRS], pid))
                     matched += 1
                     if moved_from:
                         moved += 1
@@ -2363,17 +2394,21 @@ class Service:
                 rows.sort(key=lambda r: (0 if r["club_id"] is None else 1, r["id"]))
                 pid = rows[0]["id"]
                 if rows[0]["club_id"] is not None:
+                    _at = self._shift_attrs_to_overall(rec["position"], {a: rows[0][a] for a in ATTRS}, rec["ovr"])
                     self.c.execute("UPDATE players SET club_id=NULL, contract_years=0, salary=0, on_loan=0,"
-                                   " is_ltir=0, available=1, position=?, age=? WHERE id=?",
-                                   (rec["position"], rec["age"], pid))
+                                   " is_ltir=0, available=1, position=?, age=?, "
+                                   + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                                   (rec["position"], rec["age"], *[_at[a] for a in ATTRS], pid))
                     self.c.execute("INSERT INTO transfers(player_id,from_club,to_club,season_id,note)"
                                    " VALUES(?,?,?,?,?)",
                                    (pid, rows[0]["club_id"], None, s13_id,
                                     f"Свободный агент по файлу заявок сезона 13 ({source_name})"))
                     free_released += 1
                 else:
-                    self.c.execute("UPDATE players SET position=?, age=?, contract_years=0, salary=0 WHERE id=?",
-                                   (rec["position"], rec["age"], pid))
+                    _at = self._shift_attrs_to_overall(rec["position"], {a: rows[0][a] for a in ATTRS}, rec["ovr"])
+                    self.c.execute("UPDATE players SET position=?, age=?, contract_years=0, salary=0, "
+                                   + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                                   (rec["position"], rec["age"], *[_at[a] for a in ATTRS], pid))
                 claimed.add(pid)
             else:
                 _insert_player(None, "Свободные агенты", rec)
@@ -2447,6 +2482,78 @@ class Service:
     def _apply_plr_s13_squads(self):
         return self._apply_s13_squads(self._bundled_squad_text("plr"), "plr", "age_ovr",
                                        "plr_s13_squads_v3", "13 сезон составы ПЛР.txt")
+
+    def _fix_s13_file_overalls(self) -> int:
+        """Приводит атрибуты игроков к OVR из файлов заявок сезона 13 (ЗПЛР + ПЛР).
+
+        Одноразовая починка баз, созданных до выравнивания атрибутов по OVR: трогает только
+        игроков в исходном импортном состоянии (тот же клуб, позиция и зарплата, что в файле),
+        поэтому прогресс пользователя (трансферы, новые контракты) не затрагивается.
+        Флаг s13_ovr_attrs_v1."""
+        if self.c.execute("SELECT value FROM settings WHERE key='s13_ovr_attrs_v1'").fetchone():
+            return 0
+        from .history_import import parse_s13_squads
+        fixed = 0
+
+        def _fix_one(row, rec):
+            nonlocal fixed
+            attrs = {a: row[a] for a in ATTRS}
+            new = self._shift_attrs_to_overall(rec["position"], attrs, rec["ovr"])
+            if any(new[a] != attrs[a] for a in ATTRS):
+                self.c.execute("UPDATE players SET " + ", ".join(f"{a}=?" for a in ATTRS) + " WHERE id=?",
+                               [new[a] for a in ATTRS] + [row["id"]])
+                fixed += 1
+
+        for kind, order in (("zplr", "ovr_age"), ("plr", "age_ovr")):
+            text = self._bundled_squad_text(kind)
+            if not text:
+                continue
+            league = self._zplr_league() if kind == "zplr" else self._league_by_kind("plr")
+            if league is None:
+                continue
+            lid = league["id"]
+            parsed = parse_s13_squads(text.splitlines(), order)
+            lclubs = {r["name"].lower(): r["id"] for r in self.c.execute(
+                "SELECT c.id, c.name FROM clubs c JOIN divisions d ON d.id=c.division_id "
+                "WHERE d.league_id=? AND c.deleted_at IS NULL", (lid,))}
+
+            def _find_club(raw, _kind=kind, _map=lclubs):
+                k = raw.lower()
+                if k in _map:
+                    return _map[k]
+                if _kind == "plr" and k + "-2" in _map:
+                    return _map[k + "-2"]
+                return None
+
+            for raw_name, plist in parsed["clubs"].items():
+                cid = _find_club(raw_name)
+                if cid is None:
+                    continue
+                squad = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id=?", (cid,))]
+                for rec in plist:
+                    for row in squad:
+                        full = ((row["first_name"] or "") + " " + (row["last_name"] or "")).strip()
+                        if full.lower() != rec["name"].lower():
+                            continue
+                        if row["position"] != rec["position"] or row["salary"] != rec.get("salary", 0):
+                            continue
+                        _fix_one(row, rec)
+                        break
+            free_rows = [dict(r) for r in self.c.execute("SELECT * FROM players WHERE club_id IS NULL")]
+            for rec in parsed["free_agents"]:
+                for row in free_rows:
+                    full = ((row["first_name"] or "") + " " + (row["last_name"] or "")).strip()
+                    if full.lower() != rec["name"].lower():
+                        continue
+                    if row["position"] != rec["position"]:
+                        continue
+                    _fix_one(row, rec)
+                    break
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('s13_ovr_attrs_v1','1')")
+        self._warn("13 сезон составы (OVR)", None,
+                   f"Атрибуты игроков приведены к OVR из файлов заявок сезона 13 (исправлено игроков: {fixed}).")
+        self.c.commit()
+        return fixed
 
     def _league_by_kind(self, kind: str):
         return self.c.execute("SELECT * FROM leagues WHERE kind=? ORDER BY id LIMIT 1", (kind,)).fetchone()
@@ -2838,6 +2945,11 @@ class Service:
             self._migrate_v2(text)
         except Exception:
             pass
+        try:
+            self._fix_s13_file_overalls()
+        except Exception as e:
+            self._warn("OVR из файлов заявок", None, f"Приведение атрибутов к OVR из файлов заявок не удалось: {e}")
+            self.c.commit()
         try:
             self._ensure_lc13()
         except Exception as e:

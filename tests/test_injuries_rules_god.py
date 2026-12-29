@@ -214,3 +214,36 @@ def test_auto_injury_diagnoses(env):
             s.heal_player(hit["player_id"])
     assert notes
     assert all(any(w in n for w in ("Ушиб", "Растяжение", "голеностопа", "колена", "связок", "Перелом")) for n in notes)
+
+
+def test_squad_file_overalls_match(env):
+    """Атрибуты игроков соответствуют OVR из файлов заявок сезона 13 (±1) — включая свободных агентов."""
+    s, conn, lid = env
+
+    def ovr_of(last, first=None):
+        for r in conn.execute("SELECT * FROM players WHERE last_name=?", (last,)):
+            if first is None or r["first_name"] == first:
+                return s._overall_of(dict(r))
+        return None
+
+    assert abs(ovr_of("Ugly") - 93) <= 1
+    assert abs(ovr_of("Пирс", "Элдон") - 84) <= 1
+    assert abs(ovr_of("Морроу", "Келлан") - 82) <= 1
+    assert abs(ovr_of("Тарн", "Вэй") - 75) <= 1  # свободный агент из файла
+    assert abs(ovr_of("Кокос", "Молодой") - 84) <= 1  # ПЛР, LTIR
+
+
+def test_ovr_fixup_repairs_existing_db(env):
+    """Починка уже созданной базы: сбиваем атрибуты Ugly — fixup возвращает OVR из файла; идемпотентно."""
+    s, conn, lid = env
+    ugly = conn.execute("SELECT * FROM players WHERE last_name='Ugly'").fetchone()
+    conn.execute("UPDATE players SET shooting=50, accuracy=50, passing=50, dribbling=50, speed=50, "
+                 "reaction=50, defense=50, goalkeeping=50, stamina=50 WHERE id=?", (ugly["id"],))
+    conn.commit()
+    conn.execute("DELETE FROM settings WHERE key='s13_ovr_attrs_v1'")
+    conn.commit()
+    n = s._fix_s13_file_overalls()
+    assert n >= 1
+    row = conn.execute("SELECT * FROM players WHERE id=?", (ugly["id"],)).fetchone()
+    assert abs(s._overall_of(dict(row)) - 93) <= 1
+    assert s._fix_s13_file_overalls() == 0  # второй запуск — по флагу, ничего не трогает
