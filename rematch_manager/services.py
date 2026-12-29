@@ -702,6 +702,7 @@ class Service:
         summary["season13_start_round"] = 29
         summary["controlled_club"] = "Манчестер Сити"
         self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('history_12_13_imported','1')")
+        self.c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_season_id',?)", (str(s13_id),))
         self.c.commit()
         return summary
 

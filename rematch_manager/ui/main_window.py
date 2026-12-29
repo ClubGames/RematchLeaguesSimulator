@@ -75,7 +75,7 @@ class MainWindow(QMainWindow):
         sub = QLabel("League Manager 3×3"); sub.setStyleSheet("color:#8ea2c0;font-size:12px")
         sl.addWidget(logo); sl.addWidget(sub)
         self.league_combo = QComboBox(); self.league_combo.currentIndexChanged.connect(self._on_league_changed)
-        self.season_combo = QComboBox(); self.season_combo.currentIndexChanged.connect(lambda _: self.ctx.changed())
+        self.season_combo = QComboBox(); self.season_combo.currentIndexChanged.connect(self._on_season_changed)
         sl.addWidget(QLabel("Лига")); sl.addWidget(self.league_combo)
         sl.addWidget(QLabel("Сезон")); sl.addWidget(self.season_combo)
         sl.addSpacing(8)
@@ -105,12 +105,38 @@ class MainWindow(QMainWindow):
             if self.league_combo.itemData(i) == cur: self.league_combo.setCurrentIndex(i); break
         self.reload_seasons()
 
+    def _on_season_changed(self, _i=0):
+        sid = self.season_combo.currentData()
+        if sid:
+            try: self.ctx.set_setting("last_season_id", str(sid))
+            except Exception: pass
+        self.ctx.changed()
+
     def reload_seasons(self):
         lid = self.league_combo.currentData()
         self.season_combo.blockSignals(True); self.season_combo.clear()
-        if lid:
-            for s in self.svc.seasons(lid): self.season_combo.addItem(s["name"], s["id"])
+        seasons = self.svc.seasons(lid) if lid else []
+        for s in seasons: self.season_combo.addItem(s["name"], s["id"])
         self.season_combo.blockSignals(False)
+        # сезон по умолчанию: последний выбранный пользователем; иначе — актуальный активный
+        # с максимальным номером (текущий момент лиги), а не первый пустой сезон.
+        picked = None
+        last = None
+        try:
+            r = self.conn.execute("SELECT value FROM settings WHERE key='last_season_id'").fetchone()
+            last = int(r["value"]) if r and r["value"] else None
+        except Exception:
+            pass
+        ids = [s["id"] for s in seasons]
+        if last in ids:
+            picked = last
+        else:
+            active = [s for s in seasons if s["status"] == "active"]
+            if active: picked = max(active, key=lambda s: s["number"])["id"]
+            elif seasons: picked = seasons[0]["id"]
+        for i in range(self.season_combo.count()):
+            if self.season_combo.itemData(i) == picked:
+                self.season_combo.setCurrentIndex(i); break
         self.ctx.changed()
 
     def _on_league_changed(self, _i=0):

@@ -28,10 +28,27 @@ class DashboardPage(QWidget):
         c1, l1 = card("Последние результаты"); l1.addWidget(self.last_table); row.addWidget(c1, 3)
         c2, l2 = card("Лидеры статистики сезона"); l2.addWidget(self.leaders_table); row.addWidget(c2, 2)
         lay.addLayout(row, 1)
+        self.import_card, il = card("История лиги ещё не загружена")
+        self.import_card.setStyleSheet("QFrame#Card { border: 1px solid #059669; }")
+        il.addWidget(muted("Загрузите историю ЗПЛР из файла «ЗПЛРвсяИстория.txt»: появятся завершённый сезон 6 (в файле — сезон 12) и актуальный сезон 7 (в файле — сезон 13) с текущего момента после 28-го тура. Управляемый клуб по умолчанию — Манчестер Сити."))
+        b_imp = QPushButton("Импортировать историю ЗПЛР (сезоны 6–7)…"); b_imp.setObjectName("Primary"); b_imp.clicked.connect(self.import_history)
+        il.addWidget(b_imp)
+        lay.addWidget(self.import_card)
         self.div_tables_holder = QVBoxLayout(); lay.addLayout(self.div_tables_holder, 1)
         ctx.register_refresh(self.refresh)
 
+    def import_history(self):
+        fn, _ = __import__("PySide6.QtWidgets", fromlist=["QFileDialog"]).QFileDialog.getOpenFileName(self, "Файл истории ЗПЛР", "", "Text (*.txt);;All (*.*)")
+        if not fn: return
+        text = Path(fn).read_text(encoding="utf-8", errors="ignore")
+        try:
+            self.ctx.svc.import_history_12_13(text, Path(fn).name)
+        except Exception as e: return _err(self, e)
+        self.ctx.reload_seasons(); self.ctx.changed()
+
     def refresh(self):
+        imported = self.ctx.conn.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone()
+        self.import_card.setVisible(not imported)
         sid = self.ctx.season_id()
         if not sid:
             self.lbl_league.setText("Нет лиги"); self.lbl_season.setText("Нет сезона"); return
@@ -48,7 +65,7 @@ class DashboardPage(QWidget):
         # мини-таблицы дивизионов: по одной строке-лидеру + вся таблица в разделе «Таблицы»
         while self.div_tables_holder.count():
             w = self.div_tables_holder.takeAt(0).widget()
-            if w: w.deleteLater()
+            if w: w.hide(); w.setParent(None); w.deleteLater()
         tables = self.ctx.svc.division_tables(sid)
         if tables:
             t = table_widget(["Дивизион", "Лидер", "Очки", "И", "РМ"])
@@ -401,45 +418,132 @@ class SettingsPage(QWidget):
         QMessageBox.information(self, "Готово", "Характеристики игроков развиты.")
 
 class HistoryPage(QWidget):
+    """История лиг: браузер сезонов с таблицами дивизионов, матчами и чемпионами.
+    Завершённые сезоны не перезаписываются; импортированные таблицы показываются как есть."""
     def __init__(self, ctx):
         super().__init__(); self.ctx = ctx
+        from PySide6.QtWidgets import QTabWidget as _QTW
         lay = QVBoxLayout(self); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
         lay.addWidget(head_label("История лиг"))
-        self.seasons_table = table_widget(["Лига", "Сезон", "Статус", "Чемпион плей-офф"])
-        c, l = card("Сезоны и чемпионы (старые сезоны не перезаписываются)"); l.addWidget(self.seasons_table); lay.addWidget(c)
-        c2, l2 = card("Импорт исторических файлов ПЛР / ЗПЛР и экспорт")
+        top = QHBoxLayout()
+        left = QVBoxLayout()
+        self.seasons_table = table_widget(["Лига", "Сезон", "Статус", "Чемпион"])
+        self.seasons_table.itemSelectionChanged.connect(self._on_season_row)
+        c, l = card("Сезоны (выберите, чтобы посмотреть таблицы и матчи)"); l.addWidget(self.seasons_table); left.addWidget(c, 1)
+        self.champion_label = QLabel("—"); self.champion_label.setObjectName("CardTitle"); self.champion_label.setStyleSheet("font-size:17px;color:#fbbf24")
+        b_open = QPushButton("Открыть этот сезон в программе"); b_open.setObjectName("Primary"); b_open.clicked.connect(self.open_selected)
+        b_right = QPushButton("Актуальный сезон"); b_right.clicked.connect(self.goto_current)
+        left.addWidget(self.champion_label)
+        brow = QHBoxLayout(); brow.addWidget(b_open); brow.addWidget(b_right); brow.addStretch(); left.addLayout(brow)
+        top.addLayout(left, 2)
+        self.tabs = _QTW(); top.addWidget(self.tabs, 3)
+        lay.addLayout(top, 2)
+        c2, l2 = card("Импорт и экспорт истории")
         row = QHBoxLayout()
-        b1 = QPushButton("Импортировать .txt (ЗПЛРвсяИстория / ПЛРс4сезона)"); b1.clicked.connect(self.do_import)
+        b1 = QPushButton("Импортировать .txt (общий парсер)"); b1.clicked.connect(self.do_import)
+        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 6–7 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
         b2 = QPushButton("Экспорт JSON"); b2.clicked.connect(self.export_json)
         b3 = QPushButton("Экспорт CSV"); b3.clicked.connect(self.export_csv)
-        b4 = QPushButton("Импорт истории ЗПЛР: сезоны 12–13 (текущий момент)"); b4.setObjectName("Primary"); b4.clicked.connect(self.import_12_13)
-        for b in (b1, b2, b3, b4): row.addWidget(b)
-        row.addStretch(); l2.addLayout(row); lay.addWidget(c2)
+        for b in (b1, b4, b2, b3): row.addWidget(b)
+        row.addStretch(); l2.addLayout(row)
+        l2.addWidget(muted("Импорт сезонов 6–7: сезон 6 — завершённый (в файле «сезон 12», чемпион «Манчестер Сити»), сезон 7 — актуальный момент после 28-го тура (в файле «сезон 13»), продолжение с 29-го тура."))
+        lay.addWidget(c2)
         self.warnings_view = __import__("PySide6.QtWidgets", fromlist=["QPlainTextEdit"]).QPlainTextEdit()
-        self.warnings_view.setReadOnly(True); self.warnings_view.setPlaceholderText("Предупреждения импорта и противоречия исторических файлов появятся здесь…")
-        c3, l3 = card("Предупреждения и противоречия"); l3.addWidget(self.warnings_view); lay.addWidget(c3, 1)
+        self.warnings_view.setReadOnly(True); self.warnings_view.setPlaceholderText("Предупреждения импорта появятся здесь…")
+        c3, l3 = card("Предупреждения и противоречия исторических файлов"); l3.addWidget(self.warnings_view); lay.addWidget(c3, 1)
+        self._selected_season = None; self._user_picked = False; self._programmatic = False
         ctx.register_refresh(self.refresh)
 
-    def refresh(self):
+    def _season_rows(self):
         conn = self.ctx.conn
         champ = {r["season_id"]: r["winner_id"] for r in conn.execute("SELECT season_id, winner_id FROM playoff_ties WHERE stage='final' AND winner_id IS NOT NULL")}
         names = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM clubs")}
         rows = []
-        for s in conn.execute("SELECT s.*, l.name lname FROM seasons s JOIN leagues l ON l.id=s.league_id ORDER BY l.name, s.number"):
-            rows.append([s["lname"], s["name"], s["status"], names.get(champ.get(s["id"]), "—")])
-        fill_table(self.seasons_table, rows)
+        for s in conn.execute("SELECT s.*, l.name lname FROM seasons s JOIN leagues l ON l.id=s.league_id ORDER BY s.number, l.name"):
+            rows.append((dict(s), names.get(champ.get(s["id"]), "—")))
+        return rows
+
+    def refresh(self):
+        conn = self.ctx.conn
+        rows = self._season_rows()
+        self._rows = rows
+        fill_table(self.seasons_table, [[s["lname"], s["name"], s["status"], ch] for s, ch in rows])
+        # по умолчанию показываем актуальный сезон (максимальный активный), иначе последний в списке
+        if rows:
+            ids = [s["id"] for s, _ in rows]
+            if self._user_picked and self._selected_season in ids:
+                pick = self._selected_season
+            else:
+                act = [s for s, _ in rows if s["status"] == "active"]
+                pick = (max(act, key=lambda x: x["number"])["id"] if act else rows[-1][0]["id"])
+            self._programmatic = True
+            for i, (s, _) in enumerate(rows):
+                if s["id"] == pick:
+                    self.seasons_table.selectRow(i); break
+            self._programmatic = False
+            self._selected_season = pick
+            self._load_detail(pick)
         warns = conn.execute("SELECT source_file,line_no,message FROM import_warnings ORDER BY id DESC LIMIT 200").fetchall()
-        text = "\n".join(f"[{w['source_file']}:{w['line_no']}] {w['message']}" for w in warns) or "Предупреждений нет."
-        hist = conn.execute("SELECT s.number, h.div_letter, h.div_name, h.club_name, h.played, h.w, h.wo, h.po, h.l, h.gf, h.ga, h.points FROM historical_tables h JOIN seasons s ON s.id=h.season_id ORDER BY s.number, h.div_letter, h.points DESC").fetchall()
+        self.warnings_view.setPlainText("\n".join(f"[{w['source_file']}:{w['line_no']}] {w['message']}" for w in warns) or "Предупреждений нет.")
+
+    def _on_season_row(self):
+        rows = self.seasons_table.selectionModel().selectedRows()
+        if not rows: return
+        if not self._programmatic: self._user_picked = True
+        self._selected_season = self._rows[rows[0].row()][0]["id"]
+        self._load_detail(self._selected_season)
+
+    def open_selected(self):
+        if not self._selected_season: return
+        try: self.ctx.set_setting("last_season_id", str(self._selected_season))
+        except Exception: pass
+        self.ctx.reload_seasons(); self.ctx.changed()
+        QMessageBox.information(self, "Сезон открыт", "Выбранный сезон теперь активен в программе (см. селектор сезонов слева).")
+
+    def goto_current(self):
+        self._user_picked = False
+        act = [s for s, _ in self._rows if s["status"] == "active"]
+        if act:
+            self._selected_season = max(act, key=lambda x: x["number"])["id"]
+            self._load_detail(self._selected_season)
+            for i, (s, _) in enumerate(self._rows):
+                if s["id"] == self._selected_season: self.seasons_table.selectRow(i)
+
+    def _load_detail(self, season_id):
+        conn = self.ctx.conn
+        self.tabs.clear()
+        sn = conn.execute("SELECT * FROM seasons WHERE id=?", (season_id,)).fetchone()
+        if not sn: return
+        names = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM clubs")}
+        champ_row = conn.execute("SELECT winner_id FROM playoff_ties WHERE season_id=? AND stage='final' AND winner_id IS NOT NULL", (season_id,)).fetchone()
+        self.champion_label.setText(f"{sn['name']} · Чемпион: {names.get(champ_row['winner_id'], '—')}" if champ_row else f"{sn['name']} · Чемпион ещё не определён")
+        headers = ["№", "Команда", "И", "В", "ВО", "ПО", "П", "Забито", "Пропущено", "РМ", "Очки"]
+        hist = conn.execute("SELECT * FROM historical_tables WHERE season_id=? ORDER BY div_letter, points DESC", (season_id,)).fetchall()
         if hist:
-            text += "\n\n=== ИСТОРИЧЕСКИЕ ТАБЛИЦЫ (импорт из файла) ===\n"
-            cur = None
-            for h in hist:
-                key = (h["number"], h["div_letter"], h["div_name"])
-                if key != cur:
-                    text += f"\nСезон {h['number']} · Дивизион {h['div_letter']} «{h['div_name']}»\n"; cur = key
-                text += f"{h['club_name']}: И{h['played']} В{h['w']} ВО{h['wo']} ПО{h['po']} П{h['l']} {h['gf']}:{h['ga']} — {h['points']} очков\n"
-        self.warnings_view.setPlainText(text)
+            groups = {}
+            for h in hist: groups.setdefault((h["div_letter"], h["div_name"]), []).append(h)
+            note = muted("Таблицы импортированы из исторического файла как есть (см. предупреждения ниже про точность данных источника).")
+            for (letter, dname), grows in groups.items():
+                t = table_widget(headers)
+                fill_table(t, [[i + 1, g["club_name"], g["played"], g["w"], g["wo"], g["po"], g["l"], g["gf"], g["ga"], g["gf"] - g["ga"], g["points"]] for i, g in enumerate(grows)])
+                w = QWidget(); wl = QVBoxLayout(w); wl.addWidget(note); wl.addWidget(t)
+                self.tabs.addTab(w, f"Дивизион {letter} «{dname}»")
+        else:
+            tables = self.ctx.svc.division_tables(season_id)
+            if tables:
+                for divname, tab in tables.items():
+                    t = table_widget(headers + ["Форма"])
+                    fill_table(t, [[r["place"], names.get(r["club_id"], "?"), r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"], r["gd"], r["points"], "-".join(r["form"])] for r in tab])
+                    self.tabs.addTab(t, divname)
+            else:
+                t = table_widget(headers)
+                fill_table(t, [[r["place"], names.get(r["club_id"], "?"), r["played"], r["w"], r["wo"], r["po"], r["l"], r["gf"], r["ga"], r["gd"], r["points"]] for r in self.ctx.svc.single_table(season_id)])
+                self.tabs.addTab(t, "Общая таблица")
+        # матчи сезона
+        mt = table_widget(["Тур/этап", "Матч", "Счёт", "Тип"])
+        mrows = conn.execute("SELECT m.*, h.name hn, a.name an FROM matches m JOIN clubs h ON h.id=m.home_id JOIN clubs a ON a.id=m.away_id WHERE m.season_id=? ORDER BY m.round, m.id LIMIT 400", (season_id,)).fetchall()
+        fill_table(mt, [[r["round"] if r["round"] is not None else "—", f"{r['hn']} — {r['an']}", f"{r['home_goals']}:{r['away_goals']}" + (" ОТ" if r["overtime"] else ""), {"regular": "Чемпионат", "playoff": "Плей-офф", "friendly": "Товарищеский", "historical": "Исторический"}.get(r["stage"], r["stage"])] for r in mrows])
+        self.tabs.addTab(mt, "Матчи сезона")
 
     def do_import(self):
         from ..history_import import import_into_db
@@ -455,6 +559,22 @@ class HistoryPage(QWidget):
         except Exception as e: _err(self, e)
         self.ctx.changed()
 
+    def import_12_13(self):
+        fn, _ = QFileDialog.getOpenFileName(self, "Файл истории ЗПЛР", "", "Text (*.txt);;All (*.*)")
+        if not fn: return
+        text = Path(fn).read_text(encoding="utf-8", errors="ignore")
+        try:
+            r = self.ctx.svc.import_history_12_13(text, Path(fn).name)
+            if r.get("already"):
+                QMessageBox.information(self, "Импорт", "Сезоны 6–7 уже импортированы ранее (импорт идемпотентен).")
+            else:
+                QMessageBox.information(self, "Импорт завершён",
+                    f"Сезон 6 (в файле — 12): строк итоговых таблиц {r.get('season12_table_rows')}, матчей плей-офф {r.get('season12_playoff_matches')}. Чемпион — Манчестер Сити.\n"
+                    f"Сезон 7 (в файле — 13, текущий): старт с 29-го тура, офсеты дивизиона A: {r.get('season13_divA_offsets')} клубов, управляемый клуб — Манчестер Сити.\n"
+                    "Чего нет в файле (сезоны 2–5, туры 1–26 сезона 7 кроме таблицы A, таблицы B–H после 28) — см. предупреждения ниже; ничего не выдумано.")
+        except Exception as e: _err(self, e)
+        self.ctx.reload_seasons(); self.ctx.changed()
+
     def export_json(self):
         fn, _ = QFileDialog.getSaveFileName(self, "Экспорт JSON", "rematch_export.json", "JSON (*.json)")
         if fn: self.ctx.svc.export_json(Path(fn)); QMessageBox.information(self, "Готово", f"Сохранено: {fn}")
@@ -463,21 +583,6 @@ class HistoryPage(QWidget):
         d = QFileDialog.getExistingDirectory(self, "Папка для CSV")
         if d: self.ctx.svc.export_csvs(Path(d)); QMessageBox.information(self, "Готово", "CSV-файлы клубов, игроков, матчей и календаря сохранены.")
 
-    def import_12_13(self):
-        fn, _ = QFileDialog.getOpenFileName(self, "Файл истории ЗПЛР", "", "Text (*.txt);;All (*.*)")
-        if not fn: return
-        text = Path(fn).read_text(encoding="utf-8", errors="ignore")
-        try:
-            r = self.ctx.svc.import_history_12_13(text, Path(fn).name)
-            if r.get("already"):
-                QMessageBox.information(self, "Импорт", "Сезоны 12–13 уже импортированы ранее (импорт идемпотентен).")
-            else:
-                QMessageBox.information(self, "Импорт завершён",
-                    f"Сезон 12: строк итоговых таблиц {r.get('season12_table_rows')}, матчей плей-офф {r.get('season12_playoff_matches')}. Чемпион — Манчестер Сити.\n"
-                    f"Сезон 13: старт с 29-го тура, офсеты дивизиона A: {r.get('season13_divA_offsets')} клубов, управляемый клуб — Манчестер Сити.\n"
-                    "Чего нет в файле (сезоны 2–11, туры 1–26 сезона 13 кроме таблицы A, таблицы B–H после 28) — см. предупреждения ниже; ничего не выдумано.")
-        except Exception as e: _err(self, e)
-        self.ctx.reload_seasons(); self.ctx.changed()
 
 def head_label(t):
     l = QLabel(t); l.setObjectName("CardTitle"); l.setStyleSheet("font-size:22px"); return l

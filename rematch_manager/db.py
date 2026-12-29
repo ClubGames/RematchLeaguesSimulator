@@ -126,6 +126,16 @@ def _migrate(conn) -> None:
     if "budget" not in cols:
         conn.execute("ALTER TABLE clubs ADD COLUMN budget INTEGER NOT NULL DEFAULT 0")
     conn.execute("UPDATE clubs SET budget = MAX(200000, (strength-55)*40000) WHERE budget=0 AND deleted_at IS NULL")
+    # исправление стран клубов смешанных дивизионов (D/F/G): у каждого клуба — своя реальная страна
+    _COUNTRY_FIX = {
+        "Вильярреал": "Испания", "Бетис": "Испания", "Валенсия": "Испания",
+        "Наполи": "Италия", "Рома": "Италия", "Лацио": "Италия", "Аталанта": "Италия", "Фиорентина": "Италия",
+        "Интер": "Италия", "Милан": "Италия", "Ювентус": "Италия",
+        "ПСЖ": "Франция", "Марсель": "Франция",
+        "Штутгарт": "Германия", "Боруссия Мёнхенгладбах": "Германия",
+    }
+    for _name, _country in _COUNTRY_FIX.items():
+        conn.execute("UPDATE clubs SET country=? WHERE name=? AND country LIKE '%/%'", (_country, _name))
     conn.commit()
 
 def connect(path: str | Path) -> sqlite3.Connection:

@@ -71,3 +71,24 @@ def test_delete_season(env):
 def test_import_renumbers_existing_12_13():
     #_last: если база уже импортирована со старыми номерами 12/13, повторный вызов перенумерует в 6/7
     pass
+
+def test_club_countries_single(env):
+    s, conn, lid = env
+    bad = conn.execute("SELECT name,country FROM clubs WHERE country LIKE '%/%'").fetchall()
+    assert bad == []
+    expect = {"Наполи": "Италия", "Рома": "Италия", "Интер": "Италия", "Милан": "Италия", "Ювентус": "Италия",
+              "Лацио": "Италия", "Аталанта": "Италия", "Фиорентина": "Италия",
+              "Вильярреал": "Испания", "Бетис": "Испания", "Валенсия": "Испания",
+              "ПСЖ": "Франция", "Марсель": "Франция", "Штутгарт": "Германия", "Боруссия Мёнхенгладбах": "Германия"}
+    for name, country in expect.items():
+        got = conn.execute("SELECT country FROM clubs WHERE name=?", (name,)).fetchone()[0]
+        assert got == country, (name, got)
+
+def test_import_sets_default_season(tmp_path):
+    src = Path(__file__).parent.parent / "ЗПЛРвсяИстория.txt"
+    if not src.exists(): pytest.skip("нет исторического файла")
+    conn = connect(tmp_path / "d.db"); lid = seed_zplr(conn); s = Service(conn)
+    s.import_history_12_13(src.read_text(encoding="utf-8", errors="ignore"))
+    s7 = [x for x in s.seasons(lid) if x["number"] == 7][0]
+    last = conn.execute("SELECT value FROM settings WHERE key='last_season_id'").fetchone()
+    assert last is not None and int(last["value"]) == s7["id"]
