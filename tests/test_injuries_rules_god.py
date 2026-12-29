@@ -172,3 +172,45 @@ def test_ai_tick_keeps_league_rules(env):
             assert cnt["nonltir"] <= 8, c["id"]
             assert cnt["gk_total"] >= 2, c["id"]
             assert s.cap_payroll(c["id"]) <= cap, c["id"]
+
+
+def test_lc13_created_with_documented_quarter(env):
+    """ЛЧ-13 при импорте: документированная пара 1/4 Сити–Ньюкасл + достройка по модели; сезон играется до чемпиона."""
+    s, conn, lid = env
+    lc = s._league_by_kind("champions")
+    s13 = [x for x in s.seasons(lc["id"]) if x["number"] == 13]
+    assert s13 and s13[0]["status"] == "active"
+    sid = s13[0]["id"]
+    ties = s.playoff_ties(sid, "quarter")
+    assert len(ties) == 4
+    city = s._club_by_name("Манчестер Сити"); newc = s._club_by_name("Ньюкасл")
+    assert any({t["team_a"], t["team_b"]} == {city, newc} for t in ties)
+    # играется до чемпиона (плей-офф ЛЧ — со вкладки «Плей-офф», календарь показывает пары информативно)
+    champ = None
+    for step in range(60):
+        champ = s.advance_playoffs(sid)["champion"]
+        if champ:
+            break
+        for tie in s.playoff_ties(sid):
+            if tie["winner_id"] is None:
+                for _k in range(6):
+                    if s.settle_tie(tie["id"]):
+                        break
+                    s.play_tie_match(tie["id"], seed=step * 100 + _k)
+    assert champ is not None
+    sea = [x for x in s.seasons(lc["id"]) if x["number"] == 13][0]
+    assert sea["status"] == "finished"
+
+
+def test_auto_injury_diagnoses(env):
+    """Авто-травмы — с диагнозами и сроками, а не голыми числами."""
+    s, conn, lid = env
+    other = s._club_by_name("Реал Мадрид")
+    oids = [p["id"] for p in s.club_players(other) if p["available"]]
+    notes = set()
+    for sd in range(400):
+        for hit in s._auto_injury_roll(other, oids, seed=sd):
+            notes.add(hit["text"])
+            s.heal_player(hit["player_id"])
+    assert notes
+    assert all(any(w in n for w in ("Ушиб", "Растяжение", "голеностопа", "колена", "связок", "Перелом")) for n in notes)

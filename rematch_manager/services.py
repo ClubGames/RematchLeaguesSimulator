@@ -131,9 +131,9 @@ class Service:
                                                seed=(result.seed or 0) ^ (_cid * 7919)):
                 _pn = self.c.execute("SELECT first_name,last_name FROM players WHERE id=?", (_inj["player_id"],)).fetchone()
                 _nm = f"{_pn['first_name']} {_pn['last_name']}".strip() if _pn else "?"
-                _dur = "долговременная травма (LTIR)" if _inj["ltir"] else f"пропустит {_inj['matches']} матч(ей)"
+                _dur = "долговременная, до конца сезона (LTIR)" if _inj["ltir"] else f"пропустит {_inj['matches']} матч(ей)"
                 self.c.execute("INSERT INTO match_events(match_id,minute,type,team_id,player_id,description) VALUES(?,?,?,?,?,?)",
-                               (mid, 90.0, "injury", _cid, _inj["player_id"], f"Травма: {_nm} — {_dur}"))
+                               (mid, 90.0, "injury", _cid, _inj["player_id"], f"Травма: {_nm} — {_inj.get('text', '')}, {_dur}"))
         self.c.commit()
         return mid
 
@@ -656,13 +656,15 @@ class Service:
         pid = rng.choice(list(lineup_ids))
         sev = rng.random()
         if sev < 0.60:
-            matches, ltir = rng.randint(1, 2), False
+            diag, matches, ltir = rng.choice([("Ушиб", rng.randint(1, 2)), ("Растяжение мышцы", rng.randint(1, 2))]), None, False
+            matches = diag[1]
         elif sev < 0.90:
-            matches, ltir = rng.randint(3, 5), False
+            diag, matches, ltir = rng.choice([("Повреждение голеностопа", 3), ("Травма колена", 5), ("Растяжение связок", 4)]), None, False
+            matches = diag[1]
         else:
-            matches, ltir = -1, True  # долговременный список: не играет до конца сезона
-        return [self.injure_player(pid, matches=matches, long_term=ltir,
-                                   note="Долговременная травма (LTIR)" if ltir else "Травма (после матча)")]
+            diag, matches, ltir = (rng.choice(["Разрыв крестообразных связок", "Тяжёлая травма колена", "Перелом"]), -1, True)
+            diag = (diag, -1)
+        return [self.injure_player(pid, matches=matches, long_term=ltir, note=diag[0])]
 
     def expected_salary(self, position: str, ovr: float, club_id: int | None = None) -> int:
         """Ожидаемая зарплата нового контракта по рейтингу (шкала файлов заявок: ЗПЛР ~×1, ПЛР ~×0.35)."""
@@ -1002,9 +1004,10 @@ class Service:
             for _pid, _v in _ps.items():
                 _im = int(_v.get("injured_matches", 0) or 0)
                 if _im > 0:
-                    _dur = "долговременная травма (LTIR)" if _im >= 30 else f"пропустит {_im} матч(ей)"
+                    _diag = _v.get("injury_text") or ("Долговременная травма (LTIR)" if _im >= 30 else "Травма")
+                    _dur = "до конца сезона (LTIR)" if _im >= 30 else f"пропустит {_im} матч(ей)"
                     res.events.append({"minute": 45.0, "type": "injury", "team_id": _cid, "player_id": _pid,
-                                       "player2_id": None, "text": f"Травма: {names.get(_pid, '?')} покинул поле ({_dur}, ручной ввод)"})
+                                       "player2_id": None, "text": f"Травма: {names.get(_pid, '?')} — {_diag}; {_dur} (ручной ввод)"})
                 if _v.get("sub_for"):
                     res.events.append({"minute": 45.0, "type": "sub", "team_id": _cid, "player_id": _pid,
                                        "player2_id": int(_v["sub_for"]),
@@ -1016,10 +1019,11 @@ class Service:
             for _pid, _v in _ps.items():
                 _im = int(_v.get("injured_matches", 0) or 0)
                 if _im > 0:
+                    _diag = _v.get("injury_text") or ""
                     if _im >= 30:
-                        self.injure_player(_pid, matches=-1, note="Долговременная травма (LTIR, по протоколу)")
+                        self.injure_player(_pid, matches=-1, note=_diag or "Долговременная травма (LTIR, по протоколу)")
                     else:
-                        self.injure_player(_pid, matches=_im, note="Травма (по протоколу матча)")
+                        self.injure_player(_pid, matches=_im, note=_diag or "Травма (по протоколу матча)")
         self.c.commit()
         return mid
 
@@ -2643,6 +2647,54 @@ class Service:
         self.c.commit()
         return True
 
+    def _ensure_lc13(self):
+        """ЛЧ сезона 13 — текущий кубок в мире пользователя. В файле истории задокументирована
+        только четвертьфинальная пара «Манчестер Сити» — «Ньюкасл» (ответный матч ещё впереди,
+        строка 7810; счёт первого матча в файле отсутствует). Создаём сезон 13 с этой парой (два
+        матча) и достраиваем остальные три пары 1/4 по модели ЛЧ от итогов сезона 12 — честно
+        помечено предупреждением. Сезон играется до чемпиона через вкладку «Плей-офф»/«Вселенную»."""
+        lc = self._league_by_kind("champions")
+        if lc is None:
+            return False
+        if self.c.execute("SELECT 1 FROM seasons WHERE league_id=? AND number=13", (lc["id"],)).fetchone():
+            return False
+        city = self._club_by_name("Манчестер Сити"); newc = self._club_by_name("Ньюкасл")
+        if not city or not newc:
+            return False
+        sid = self.create_season(lc["id"], 13, "Кубок Чемпионов 13")
+        conf = self.c.execute("SELECT id FROM conferences WHERE league_id=? ORDER BY id LIMIT 1", (lc["id"],)).fetchone()
+        conf_id = conf["id"] if conf else None
+        zorder, porder = self._lc_participants(10)
+        fill = []
+        for cid in list(zorder) + list(porder):
+            if cid not in (city, newc) and cid not in fill:
+                fill.append(cid)
+            if len(fill) >= 6:
+                break
+        pairs = [(city, newc)]
+        f6 = fill[:6]
+        for a, b in ((f6[0], f6[5]), (f6[1], f6[4]), (f6[2], f6[3])):
+            if a and b:
+                pairs.append((a, b))
+        clubs13 = {city, newc}
+        for a, b in pairs:
+            clubs13.update((a, b))
+        for cid in clubs13:
+            self.c.execute("INSERT OR IGNORE INTO club_seasons(season_id,club_id,conference_id,division_id) VALUES(?,?,?,NULL)",
+                           (sid, cid, conf_id))
+        for i, (a, b) in enumerate(pairs):
+            self.c.execute("INSERT INTO playoff_ties(season_id,stage,tie_index,team_a,team_b,format) VALUES(?,?,?,?,?,?)",
+                           (sid, "quarter", i, a, b, "two_leg"))
+        self.c.commit()
+        self._warn("ЗПЛРвсяИстория.txt", 7810,
+                   "Кубок Чемпионов, сезон 13: в файле задокументирована только четвертьфинальная пара «Манчестер Сити» — "
+                   "«Ньюкасл» (ответный матч 1/4 ещё впереди; счёт первого матча в файле не указан — в программе пара "
+                   "разыгрывается двумя матчами с нуля). Остальные три пары 1/4 в файле не названы — достроены моделью ЛЧ "
+                   "по итогам завершённых сезонов 12 (порядок участников как в _lc_participants). Групповой этап ЛЧ-13 "
+                   "в файле не описан — не выдумывался, сетка сразу с 1/4.")
+        self.c.commit()
+        return True
+
     def _lc_participants(self, limit: int = 10):
         """Порядок квалификации ЛЧ от лиги: чемпион последнего завершённого сезона первым,
         затем победители дивизионов (по очкам), вторые места, третьи и т.д.; добивка — по силе."""
@@ -2786,6 +2838,11 @@ class Service:
             self._migrate_v2(text)
         except Exception:
             pass
+        try:
+            self._ensure_lc13()
+        except Exception as e:
+            self._warn("ЛЧ-13", None, f"Кубок Чемпионов 13 не создан: {e}")
+            self.c.commit()
         if self.c.execute("SELECT value FROM settings WHERE key='history_12_13_imported'").fetchone():
             return False
         if not text:
